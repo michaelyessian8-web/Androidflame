@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.flametv"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.flametv"
