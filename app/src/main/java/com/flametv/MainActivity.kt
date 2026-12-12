@@ -1,0 +1,199 @@
+package com.flametv
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.flametv.data.database.MediaItemEntity
+import com.flametv.ui.LibraryViewModel
+import com.flametv.ui.screen.DetailsScreen
+import com.flametv.ui.screen.HomeScreen
+import com.flametv.ui.screen.LibraryScreen
+import com.flametv.ui.screen.PlayerScreen
+import com.flametv.ui.screen.SearchScreen
+import com.flametv.ui.screen.ServerSetupScreen
+import com.flametv.ui.theme.BackgroundBlack
+import com.flametv.ui.theme.FlameRed
+import com.flametv.ui.theme.FlameTVTheme
+import com.flametv.ui.theme.SurfaceDark
+import com.flametv.ui.theme.TextSecondary
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            FlameTVTheme {
+                FlameTvApp()
+            }
+        }
+    }
+}
+
+private data class RailDestination(val route: String, val label: String, val glyph: String)
+
+private val railDestinations = listOf(
+    RailDestination("search", "Search", "⌕"),
+    RailDestination("home", "Home", "⌂"),
+    RailDestination("movies", "Movies", "▦"),
+    RailDestination("tv", "TV Shows", "▤"),
+    RailDestination("settings", "Server Setup", "⚙")
+)
+
+@Composable
+private fun FlameTvApp() {
+    val navController = rememberNavController()
+    val viewModel: LibraryViewModel = viewModel()
+    val backStack by navController.currentBackStackEntryAsState()
+    val currentRoute = backStack?.destination?.route ?: "home"
+    val isPlayer = currentRoute.startsWith("player")
+    val isDetails = currentRoute.startsWith("details")
+
+    fun openDetails(item: MediaItemEntity) {
+        navController.navigate("details/${item.id}") { launchSingleTop = true }
+    }
+    fun play(item: MediaItemEntity) {
+        navController.navigate("player/${item.id}") { launchSingleTop = true }
+    }
+
+    Row(Modifier.fillMaxSize().background(BackgroundBlack)) {
+        if (!isPlayer) {
+            NavigationRail(
+                currentRoute = currentRoute,
+                onSelect = { dest ->
+                    navController.navigate(dest) {
+                        popUpTo("home") { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                }
+            )
+        }
+        NavHost(
+            navController = navController,
+            startDestination = "home",
+            modifier = Modifier.weight(1f).fillMaxSize()
+        ) {
+            composable("home") {
+                HomeScreen(viewModel = viewModel, onOpenDetails = ::openDetails, onPlay = { play(it) })
+            }
+            composable("search") {
+                SearchScreen(viewModel = viewModel, onOpenDetails = ::openDetails)
+            }
+            composable("movies") {
+                val movies by viewModel.movies.collectAsState()
+                LibraryScreen("Movies", movies, isShows = false, onOpenDetails = ::openDetails)
+            }
+            composable("tv") {
+                val episodes by viewModel.episodes.collectAsState()
+                LibraryScreen("TV Shows", episodes, isShows = true, onOpenDetails = ::openDetails)
+            }
+            composable("settings") {
+                ServerSetupScreen(viewModel = viewModel)
+            }
+            composable(
+                route = "details/{itemId}",
+                arguments = listOf(navArgument("itemId") { type = NavType.IntType })
+            ) { entry ->
+                val id = entry.arguments?.getInt("itemId") ?: 0
+                DetailsScreen(viewModel = viewModel, startItemId = id, onPlay = { play(it) })
+            }
+            composable(
+                route = "player/{itemId}",
+                arguments = listOf(navArgument("itemId") { type = NavType.IntType })
+            ) { entry ->
+                val id = entry.arguments?.getInt("itemId") ?: 0
+                PlayerScreen(
+                    viewModel = viewModel,
+                    itemId = id,
+                    onExit = { navController.popBackStack() },
+                    onPlayNext = { nextId ->
+                        navController.navigate("player/$nextId") {
+                            launchSingleTop = true
+                            popUpTo("player/$id") { inclusive = true }
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NavigationRail(currentRoute: String, onSelect: (String) -> Unit) {
+    Column(
+        Modifier.width(104.dp).fillMaxSize().background(Color(0xFF0E0E12))
+            .padding(top = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Top
+    ) {
+        Text("FLAME", color = FlameRed, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+        Text("TV", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(bottom = 26.dp))
+        railDestinations.forEach { dest ->
+            RailItem(
+                glyph = dest.glyph,
+                label = dest.label,
+                selected = currentRoute == dest.route || (dest.route == "tv" && currentRoute.startsWith("details")),
+                onClick = { onSelect(dest.route) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun RailItem(glyph: String, label: String, selected: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Column(
+        Modifier.padding(vertical = 6.dp).width(92.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) SurfaceDark else Color.Transparent)
+            .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(10.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .focusable().clickable { onClick() }
+            .padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(glyph, color = if (selected || focused) Color.White else TextSecondary, fontSize = 24.sp)
+        Text(
+            label,
+            color = if (selected || focused) Color.White else TextSecondary,
+            fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp, start = 4.dp, end = 4.dp)
+        )
+    }
+}

@@ -1,0 +1,269 @@
+package com.flametv.ui.screen
+
+import android.net.Uri
+import android.view.KeyEvent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.nativeKeyEvent
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import com.flametv.data.database.MediaItemEntity
+import com.flametv.ui.LibraryViewModel
+import com.flametv.ui.nextEpisodeAfter
+import okhttp3.Credentials
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+
+/**
+ * Full-screen Media3/ExoPlayer streaming straight from the LAN HTTP/WebDAV URL.
+ * HTTP Range requests give instant seeking; video bytes are never cached on the Onn box.
+ *
+ * D-pad: Left/Right = seek -/+10s, Up = cycle audio track, Down = cycle subtitles/off,
+ *        Center (via on-screen controller) = play/pause.
+ */
+@Composable
+fun PlayerScreen(
+    viewModel: LibraryViewModel,
+    itemId: Int,
+    onExit: () -> Unit,
+    onPlayNext: (Int) -> Unit
+) {
+    val context = LocalContext.current
+    val all by viewModel.allItems.collectAsState()
+    val settings by viewModel.settings.collectAsState()
+    val item = remember(all, itemId) { all.firstOrNull { it.id == itemId } }
+
+    if (item == null) {
+        Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+            Text("Loading…", color = Color.White, fontSize = 18.sp)
+        }
+        return
+    }
+
+    val nextEpisode = remember(all, item) { nextEpisodeAfter(all, item) }
+    var showNext by remember(item.id) { mutableStateOf(false) }
+    var hint by remember { mutableStateOf("") }
+    val containerFocus = remember { FocusRequester() }
+    val nextFocus = remember { FocusRequester() }
+    var audioChoice by remember(item.id) { mutableIntStateOf(-1) }
+    var textChoice by remember(item.id) { mutableIntStateOf(-1) }
+
+    val player = remember(item.id, item.url, settings.username) {
+        val httpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .apply {
+                if (settings.username.isNotBlank()) {
+                    addInterceptor(Interceptor { chain ->
+                        chain.proceed(
+                            chain.request().newBuilder()
+                                .header(
+                                    "Authorization",
+                                    Credentials.basic(settings.username, settings.password)
+                                )
+                                .build()
+                        )
+                    })
+                }
+            }
+            .build()
+        val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
+            .setSeekBackIncrementMs(10_000)
+            .setSeekForwardIncrementMs(10_000)
+            .build()
+            .apply {
+                val mediaBuilder = MediaItem.Builder().setUri(item.url)
+                item.subtitleUrl?.let { sub ->
+                    val mime = when {
+                        sub.endsWith(".vtt", true) -> MimeTypes.TEXT_VTT
+                        sub.endsWith(".ass", true) || sub.endsWith(".ssa", true) -> MimeTypes.TEXT_SSA
+                        else -> MimeTypes.APPLICATION_SUBRIP
+                    }
+                    mediaBuilder.setSubtitleConfigurations(
+                        listOf(
+                            MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub))
+                                .setMimeType(mime)
+                                .setLanguage("en")
+                                .setLabel("External")
+                                .build()
+                        )
+                    )
+                }
+                setMediaItem(mediaBuilder.build())
+                prepare()
+                playWhenReady = true
+                if (item.positionMs > 30_000) seekTo(item.positionMs)
+            }
+    }
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED && nextEpisode != null) showNext = true
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            runCatching {
+                if (player.duration > 0) {
+                    viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+                }
+            }
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+
+    // Auto-save progress every 10 seconds while playing.
+    LaunchedEffect(player) {
+        while (true) {
+            kotlinx.coroutines.delay(10_000)
+            if (player.isPlaying && player.duration > 0) {
+                viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+            }
+        }
+    }
+
+    LaunchedEffect(showNext) {
+        if (showNext) runCatching { nextFocus.requestFocus() }
+    }
+    LaunchedEffect(Unit) { runCatching { containerFocus.requestFocus() } }
+
+    fun cycleTrack(type: Int, currentChoice: Int): Int {
+        val options = mutableListOf<Pair<Tracks.Group, Int>>()
+        for (group in player.currentTracks.groups) {
+            if (group.type == type) for (i in 0 until group.length) options.add(group to i)
+        }
+        if (options.isEmpty()) { hint = "No track of this type"; return currentChoice }
+        val next = (currentChoice + 1) % (options.size + 1) // last slot = off / auto-reset
+        val builder = player.trackSelectionParameters.buildUpon()
+        if (next >= options.size) {
+            builder.setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT)
+            if (type == C.TRACK_TYPE_AUDIO) hint = "Audio: Auto"
+            else hint = "Subtitles: Off"
+        } else {
+            val (group, idx) = options[next]
+            builder.setTrackTypeDisabled(type, false)
+            builder.setOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(idx)))
+            hint = if (type == C.TRACK_TYPE_AUDIO) "Audio track ${next + 1}/${options.size}"
+            else "Subtitle track ${next + 1}/${options.size}"
+        }
+        player.trackSelectionParameters = builder.build()
+        return if (next >= options.size) -1 else next
+    }
+
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
+            .focusRequester(containerFocus)
+            .onKeyEvent { event ->
+                when (event.nativeKeyEvent.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        player.seekBack(); hint = "-10s"; true
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        player.seekForward(); hint = "+10s"; true
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        audioChoice = cycleTrack(C.TRACK_TYPE_AUDIO, audioChoice); true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        textChoice = cycleTrack(C.TRACK_TYPE_TEXT, textChoice); true
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                        if (player.isPlaying) player.pause() else player.play(); true
+                    }
+                    else -> false
+                }
+            }
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    this.player = player
+                    useController = true
+                    controllerShowTimeoutMs = 4_000
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+                .pointerInput(Unit) { detectTapGestures { } } // swallow stray touches; remote drives UI
+        )
+
+        if (hint.isNotBlank()) {
+            Text(
+                hint, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 28.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+            LaunchedEffect(hint) {
+                kotlinx.coroutines.delay(1_800); hint = ""
+            }
+        }
+
+        if (showNext && nextEpisode != null) {
+            Column(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp)
+                    .background(Color.Black.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    "Up Next: ${nextEpisode.episodeTitle.ifBlank { nextEpisode.title }}",
+                    color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold
+                )
+                Button(
+                    onClick = {
+                        viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+                        onPlayNext(nextEpisode.id)
+                    },
+                    shape = RoundedCornerShape(8),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
+                    modifier = Modifier.focusRequester(nextFocus).padding(top = 14.dp)
+                ) { Text("▶  Next Episode", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                Text("Press Back to return to details", color = Color(0xFFB3B3B3), fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp))
+            }
+        }
+    }
+}

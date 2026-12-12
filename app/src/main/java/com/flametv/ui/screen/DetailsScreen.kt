@@ -1,0 +1,257 @@
+package com.flametv.ui.screen
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.tv.foundation.lazy.TvLazyColumn
+import androidx.tv.foundation.lazy.TvLazyRow
+import coil.compose.AsyncImage
+import com.flametv.data.database.MediaItemEntity
+import com.flametv.ui.LibraryViewModel
+import com.flametv.ui.episodesForShow
+import com.flametv.ui.theme.BackgroundBlack
+import com.flametv.ui.theme.FlameRed
+import com.flametv.ui.theme.SurfaceDark
+import com.flametv.ui.theme.TextSecondary
+
+@Composable
+fun DetailsScreen(
+    viewModel: LibraryViewModel,
+    startItemId: Int,
+    onPlay: (MediaItemEntity) -> Unit
+) {
+    val all by viewModel.allItems.collectAsState()
+    val start = all.firstOrNull { it.id == startItemId } ?: all.firstOrNull()
+    if (start == null) {
+        Box(Modifier.fillMaxSize().background(BackgroundBlack), contentAlignment = Alignment.Center) {
+            Text("Loading…", color = Color.White, fontSize = 18.sp)
+        }
+        return
+    }
+
+    if (!start.isTv) {
+        MovieDetails(item = start, onPlay = { onPlay(start) })
+    } else {
+        TvShowDetails(viewModel = viewModel, start = start, onPlay = onPlay)
+    }
+}
+
+@Composable
+private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
+    Column(Modifier.fillMaxSize().background(BackgroundBlack)) {
+        Box(Modifier.fillMaxWidth().height(430.dp)) {
+            val backdrop = item.backdropUrl.ifBlank { item.posterUrl }
+            if (backdrop.isNotBlank()) {
+                AsyncImage(backdrop, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            }
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.horizontalGradient(
+                        listOf(Color.Black.copy(alpha = 0.85f), Color.Black.copy(alpha = 0.3f), Color.Transparent)
+                    )
+                )
+            )
+            Column(Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 32.dp).fillMaxWidth(0.65f)) {
+                Text(item.title, color = Color.White, fontSize = 42.sp, fontWeight = FontWeight.Bold)
+                val meta = buildString {
+                    item.year?.let { append("$it  ") }
+                    if (item.rating > 0f) append("★ %.1f".format(item.rating))
+                }
+                if (meta.isNotBlank()) Text(meta, color = TextSecondary, fontSize = 15.sp, modifier = Modifier.padding(top = 8.dp))
+                Button(
+                    onClick = onPlay, shape = RoundedCornerShape(6),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                    modifier = Modifier.padding(top = 18.dp).height(48.dp)
+                ) {
+                    Text(
+                        if (item.positionMs > 30_000) "▶  Resume" else "▶  Play",
+                        fontSize = 17.sp, fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+        Text(
+            item.overview.ifBlank { "No synopsis available. Add a TMDB API key in Server Setup to fetch artwork and descriptions." },
+            color = Color(0xFFE5E5E5), fontSize = 16.sp, lineHeight = 24.sp,
+            modifier = Modifier.padding(start = 48.dp, end = 200.dp, top = 24.dp)
+        )
+    }
+}
+
+@Composable
+private fun TvShowDetails(
+    viewModel: LibraryViewModel,
+    start: MediaItemEntity,
+    onPlay: (MediaItemEntity) -> Unit
+) {
+    val all by viewModel.allItems.collectAsState()
+    val episodes = remember(all, start.showKey) { episodesForShow(all, start) }
+    val seasons = remember(episodes) { episodes.mapNotNull { it.season }.distinct().sorted() }
+    var selectedSeason by remember(start.id) { mutableIntStateOf(start.season ?: seasons.firstOrNull() ?: 1) }
+    if (selectedSeason !in seasons && seasons.isNotEmpty()) selectedSeason = seasons.first()
+    val seasonEpisodes = episodes.filter { (it.season ?: 1) == selectedSeason }
+    val lastWatched = episodes.filter { it.positionMs > 30_000 }.maxByOrNull { it.lastPlayedAt } ?: start
+
+    TvLazyColumn(
+        Modifier.fillMaxSize().background(BackgroundBlack),
+        contentPadding = PaddingValues(bottom = 48.dp)
+    ) {
+        item {
+            Box(Modifier.fillMaxWidth().height(400.dp)) {
+                val backdrop = start.backdropUrl.ifBlank { start.posterUrl }
+                if (backdrop.isNotBlank()) {
+                    AsyncImage(backdrop, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                }
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.horizontalGradient(
+                            listOf(Color.Black.copy(alpha = 0.85f), Color.Black.copy(alpha = 0.3f), Color.Transparent)
+                        )
+                    )
+                )
+                Column(Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 30.dp).fillMaxWidth(0.65f)) {
+                    Text(start.title, color = Color.White, fontSize = 42.sp, fontWeight = FontWeight.Bold)
+                    val meta = buildString {
+                        start.year?.let { append("$it  ") }
+                        if (start.rating > 0f) append("★ %.1f  ".format(start.rating))
+                        append("TV Series")
+                    }
+                    Text(meta, color = TextSecondary, fontSize = 15.sp, modifier = Modifier.padding(top = 8.dp))
+                    Text(
+                        start.overview, color = Color(0xFFE5E5E5), fontSize = 15.sp, maxLines = 3,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp)
+                    )
+                    Button(
+                        onClick = { onPlay(lastWatched) }, shape = RoundedCornerShape(6),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                        modifier = Modifier.padding(top = 16.dp).height(48.dp)
+                    ) { Text("▶  Play", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+
+        item {
+            Text(
+                "Episodes", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 48.dp, top = 28.dp, bottom = 10.dp)
+            )
+        }
+        item {
+            TvLazyRow(
+                contentPadding = PaddingValues(horizontal = 48.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(seasons, key = { "season-$it" }) { season ->
+                    SeasonChip(
+                        label = "Season $season",
+                        selected = season == selectedSeason,
+                        onClick = { selectedSeason = season }
+                    )
+                }
+            }
+        }
+
+        items(seasonEpisodes, key = { "ep-${it.id}" }) { ep ->
+            EpisodeRow(episode = ep, onPlay = { onPlay(ep) })
+        }
+    }
+}
+
+@Composable
+private fun SeasonChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        Modifier.clip(RoundedCornerShape(20.dp))
+            .background(if (selected) FlameRed else SurfaceDark)
+            .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(20.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .focusable().clickable { onClick() }
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+    ) {
+        Text(label, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun EpisodeRow(episode: MediaItemEntity, onPlay: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 48.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (focused) SurfaceDark.copy(alpha = 0.9f) else Color.Transparent)
+            .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(8.dp))
+            .onFocusChanged { focused = it.isFocused }
+            .focusable().clickable { onPlay() }
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "${episode.episode ?: 0}", color = Color.White, fontSize = 24.sp,
+            fontWeight = FontWeight.Bold, modifier = Modifier.width(48.dp)
+        )
+        Box(Modifier.size(width = 200.dp, height = 112.dp).clip(RoundedCornerShape(6.dp)).background(SurfaceDark)) {
+            val still = episode.episodeStillUrl.ifBlank { episode.backdropUrl }
+            if (still.isNotBlank()) {
+                AsyncImage(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else if (focused) {
+                Text("▶", color = Color.White, fontSize = 26.sp, modifier = Modifier.align(Alignment.Center))
+            }
+            if (episode.progressFraction > 0f) {
+                Box(
+                    Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp)
+                        .background(Color.Black.copy(alpha = 0.6f))
+                ) {
+                    Box(Modifier.fillMaxWidth(episode.progressFraction).height(4.dp).background(FlameRed))
+                }
+            }
+        }
+        Column(Modifier.padding(start = 20.dp).weight(1f)) {
+            Text(
+                episode.episodeTitle.ifBlank { "Episode ${episode.episode ?: 0}" },
+                color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
+            )
+            Text(
+                episode.episodeOverview.ifBlank { episode.overview },
+                color = TextSecondary, fontSize = 14.sp, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+        if (focused) {
+            Text("▶  Play", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 16.dp))
+        }
+    }
+}

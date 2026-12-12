@@ -1,0 +1,18 @@
+# Android / Gradle (builds happen in GitHub Actions, never locally)
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+!app/src/main/res/drawable/*.xml
+
+# Misc
+.DS_Store
+Thumbs.db
+*.log

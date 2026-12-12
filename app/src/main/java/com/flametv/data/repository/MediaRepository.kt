@@ -1,0 +1,161 @@
+package com.flametv.data.repository
+
+import com.flametv.data.database.MediaItemDao
+import com.flametv.data.database.MediaItemEntity
+import com.flametv.data.network.TmdbClient
+import com.flametv.data.network.VirtualFolderCrawler
+import com.flametv.data.parser.TorrentFilenameParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+
+/**
+ * Sync flow:
+ *  1. Crawl the LAN virtual folder (HTML index pages only - no video bytes).
+ *  2. Parse torrent filenames -> title/year/season/episode, group episodes as TV.
+ *  3. Upsert rows into Room (preserving watch progress for unchanged URLs).
+ *  4. Enrich with TMDB posters/backdrops/overviews + per-episode stills/titles.
+ */
+class MediaRepository(private val dao: MediaItemDao) {
+
+    fun observeAll(): Flow<List<MediaItemEntity>> = dao.observeAll()
+    fun observeMovies(): Flow<List<MediaItemEntity>> = dao.observeMovies()
+    fun observeEpisodes(): Flow<List<MediaItemEntity>> = dao.observeEpisodes()
+    fun observeContinueWatching(): Flow<List<MediaItemEntity>> = dao.observeContinueWatching()
+    fun observeRecentlyAdded(): Flow<List<MediaItemEntity>> = dao.observeRecentlyAdded()
+    fun observeShowEpisodes(tmdbId: Int?, title: String): Flow<List<MediaItemEntity>> =
+        dao.observeShowEpisodes(tmdbId, title)
+    fun observeShowSeasons(tmdbId: Int?, title: String): Flow<List<Int>> =
+        dao.observeShowSeasons(tmdbId, title)
+    fun observeById(id: Int): Flow<List<MediaItemEntity>> =
+        dao.observeAll() // filtered in UI by id; simple + keeps a single source of truth
+
+    suspend fun getById(id: Int): MediaItemEntity? = dao.getById(id)
+
+    suspend fun saveProgress(id: Int, positionMs: Long, durationMs: Long) =
+        dao.updateProgress(id, positionMs, durationMs)
+
+    /** Next episode (same show, next season/episode) for the "Next Episode" prompt. */
+    suspend fun findNextEpisode(current: MediaItemEntity): MediaItemEntity? {
+        if (!current.isTv) return null
+        val sorted = dao.observeShowEpisodes(current.tmdbId, current.title).first()
+            .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
+        val idx = sorted.indexOfFirst { it.id == current.id }
+        return sorted.getOrNull(idx + 1)
+    }
+
+    suspend fun syncVirtualFolder(
+        serverUrl: String,
+        username: String,
+        password: String,
+        tmdbApiKey: String,
+        onProgress: (String) -> Unit = {}
+    ): Int = withContext(Dispatchers.IO) {
+        require(serverUrl.isNotBlank()) { "Enter your server URL first (e.g. http://192.168.1.20:8000)" }
+        onProgress("Scanning virtual folder…")
+        val discovered = VirtualFolderCrawler(username, password).crawl(serverUrl)
+        onProgress("Found ${discovered.size} video file(s). Indexing…")
+
+        val now = System.currentTimeMillis()
+        val items = discovered.map { file ->
+            val parsed = TorrentFilenameParser.parse(file.fileName)
+            val existing = dao.getByUrl(file.url)
+            MediaItemEntity(
+                id = existing?.id ?: 0,
+                url = file.url,
+                subtitleUrl = file.subtitleUrl,
+                fileName = file.fileName,
+                title = parsed.title,
+                year = existing?.year ?: parsed.year,
+                season = parsed.season,
+                episode = parsed.episode,
+                isTv = parsed.isTv,
+                tmdbId = existing?.tmdbId,
+                overview = existing?.overview ?: "",
+                posterUrl = existing?.posterUrl ?: "",
+                backdropUrl = existing?.backdropUrl ?: "",
+                rating = existing?.rating ?: 0f,
+                episodeTitle = existing?.episodeTitle ?: "",
+                episodeOverview = existing?.episodeOverview ?: "",
+                episodeStillUrl = existing?.episodeStillUrl ?: "",
+                positionMs = existing?.positionMs ?: 0L,
+                durationMs = existing?.durationMs ?: 0L,
+                lastPlayedAt = existing?.lastPlayedAt ?: 0L,
+                addedAt = existing?.addedAt ?: now
+            )
+        }
+        if (items.isNotEmpty()) dao.insertAll(items)
+        if (items.isNotEmpty()) dao.deleteMissing(items.map { it.url })
+
+        if (tmdbApiKey.isNotBlank()) {
+            onProgress("Fetching TMDB artwork…")
+            enrichWithTmdb(items, tmdbApiKey, onProgress)
+            onProgress("Sync complete.")
+        } else {
+            onProgress("Indexed ${items.size} file(s). Add a free TMDB API key for artwork.")
+        }
+        items.size
+    }
+
+    private suspend fun enrichWithTmdb(
+        items: List<MediaItemEntity>,
+        apiKey: String,
+        onProgress: (String) -> Unit
+    ) {
+        // Unique titles only - one TMDB lookup per show/movie.
+        val seasonCache = mutableMapOf<String, com.flametv.data.network.TmdbSeason>()
+        items.filter { !it.isTv }.forEach { item ->
+            try {
+                val hit = TmdbClient.api.searchMovies(apiKey, item.title, item.year)
+                    .results.firstOrNull()
+                    ?: TmdbClient.api.searchTv(apiKey, item.title).results.firstOrNull()
+                    ?: return@forEach
+                dao.getByUrl(item.url)?.let { cur ->
+                    dao.update(
+                        cur.copy(
+                            tmdbId = hit.id,
+                            title = hit.displayTitle.ifBlank { cur.title },
+                            overview = hit.overview,
+                            posterUrl = hit.posterUrl(),
+                            backdropUrl = hit.backdropUrl(),
+                            rating = hit.voteAverage
+                        )
+                    )
+                }
+            } catch (_: Exception) { /* offline / bad key: keep parsed metadata */ }
+        }
+
+        items.filter { it.isTv }.groupBy { it.title.lowercase() }.forEach { (_, eps) ->
+            val first = eps.first()
+            try {
+                val hit = TmdbClient.api.searchTv(apiKey, first.title).results.firstOrNull()
+                    ?: return@forEach
+                eps.forEach { ep ->
+                    val season = ep.season ?: 1
+                    val tmdbSeason = seasonCache.getOrPut("${hit.id}:$season") {
+                        try { TmdbClient.api.getSeason(apiKey, hit.id, season) }
+                        catch (_: Exception) { com.flametv.data.network.TmdbSeason() }
+                    }
+                    val tmdbEp = tmdbSeason.episodes.firstOrNull { it.episodeNumber == ep.episode }
+                    dao.getByUrl(ep.url)?.let { cur ->
+                        dao.update(
+                            cur.copy(
+                                tmdbId = hit.id,
+                                title = hit.displayTitle.ifBlank { cur.title },
+                                overview = hit.overview,
+                                posterUrl = hit.posterUrl(),
+                                backdropUrl = hit.backdropUrl(),
+                                rating = hit.voteAverage,
+                                episodeTitle = tmdbEp?.name ?: "",
+                                episodeOverview = tmdbEp?.overview ?: "",
+                                episodeStillUrl = tmdbEp?.stillUrl() ?: ""
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) { /* keep parsed metadata */ }
+            onProgress("Matched artwork for “${first.title}”…")
+        }
+    }
+}

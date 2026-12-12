@@ -1,0 +1,10 @@
+# Version catalog intentionally kept minimal: dependency versions are pinned
+# directly in app/build.gradle.kts for predictable Termux/ARM64 builds.
+[versions]
+# (reserved)
+
+[libraries]
+# (reserved)
+
+[plugins]
+# (reserved)

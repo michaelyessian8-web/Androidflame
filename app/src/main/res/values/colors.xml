@@ -1,0 +1,12 @@
+<resources>
+    <color name="black">#000000</color>
+    <color name="dark_gray">#1A1A1A</color>
+    <color name="darker_gray">#0D0D0D</color>
+    <color name="gray_medium">#555555</color>
+    <color name="gray_light">#CCCCCC</color>
+    <color name="white">#FFFFFF</color>
+    <color name="red_accent">#FF0000</color>
+    <color name="orange_accent">#FF6600</color>
+    <color name="green_accent">#4CAF50</color>
+    <color name="blue_accent">#00A8FF</color>
+</resources>

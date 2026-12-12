@@ -1,0 +1,115 @@
+package com.flametv.data.network
+
+import com.google.gson.annotations.SerializedName
+import okhttp3.OkHttpClient
+import retrofit2.Retrofit
+import retrofit2.converter.gson.GsonConverterFactory
+import retrofit2.http.GET
+import retrofit2.http.Path
+import retrofit2.http.Query
+import java.util.concurrent.TimeUnit
+
+/** Free TMDB REST API (https://www.themoviedb.org). Key is user-supplied, stored in DataStore. */
+interface TmdbApi {
+    @GET("search/movie")
+    suspend fun searchMovies(
+        @Query("api_key") apiKey: String,
+        @Query("query") query: String,
+        @Query("year") year: Int? = null,
+        @Query("include_adult") includeAdult: Boolean = false,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
+
+    @GET("search/tv")
+    suspend fun searchTv(
+        @Query("api_key") apiKey: String,
+        @Query("query") query: String,
+        @Query("include_adult") includeAdult: Boolean = false,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
+
+    @GET("movie/{id}")
+    suspend fun getMovie(
+        @Query("api_key") apiKey: String,
+        @Path("id") id: Int,
+        @Query("language") language: String = "en-US"
+    ): TmdbItem
+
+    @GET("tv/{id}")
+    suspend fun getTv(
+        @Query("api_key") apiKey: String,
+        @Path("id") id: Int,
+        @Query("language") language: String = "en-US"
+    ): TmdbItem
+
+    @GET("tv/{id}/season/{season_number}")
+    suspend fun getSeason(
+        @Query("api_key") apiKey: String,
+        @Path("id") id: Int,
+        @Path("season_number") season: Int,
+        @Query("language") language: String = "en-US"
+    ): TmdbSeason
+}
+
+data class TmdbSearchResponse(
+    val page: Int = 1,
+    @SerializedName("total_results") val totalResults: Int = 0,
+    val results: List<TmdbItem> = emptyList()
+)
+
+data class TmdbItem(
+    val id: Int = 0,
+    @SerializedName("media_type") val mediaType: String = "",
+    val title: String? = null,
+    val name: String? = null,
+    @SerializedName("original_title") val originalTitle: String? = null,
+    @SerializedName("original_name") val originalName: String? = null,
+    val overview: String = "",
+    @SerializedName("poster_path") val posterPath: String? = null,
+    @SerializedName("backdrop_path") val backdropPath: String? = null,
+    @SerializedName("vote_average") val voteAverage: Float = 0f,
+    @SerializedName("release_date") val releaseDate: String? = null,
+    @SerializedName("first_air_date") val firstAirDate: String? = null
+) {
+    val displayTitle: String get() = title ?: name ?: originalTitle ?: originalName ?: ""
+    fun posterUrl(size: String = "w500"): String =
+        posterPath?.let { "https://image.tmdb.org/t/p/$size$it" } ?: ""
+    fun backdropUrl(size: String = "w1280"): String =
+        backdropPath?.let { "https://image.tmdb.org/t/p/$size$it" } ?: ""
+}
+
+data class TmdbSeason(
+    val id: Int = 0,
+    val name: String = "",
+    @SerializedName("season_number") val seasonNumber: Int = 0,
+    val episodes: List<TmdbEpisode> = emptyList()
+)
+
+data class TmdbEpisode(
+    val id: Int = 0,
+    val name: String = "",
+    @SerializedName("episode_number") val episodeNumber: Int = 0,
+    @SerializedName("season_number") val seasonNumber: Int = 0,
+    val overview: String = "",
+    @SerializedName("still_path") val stillPath: String? = null,
+    @SerializedName("vote_average") val voteAverage: Float = 0f
+) {
+    fun stillUrl(size: String = "w500"): String =
+        stillPath?.let { "https://image.tmdb.org/t/p/$size$it" } ?: ""
+}
+
+object TmdbClient {
+    private val okHttp = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    val api: TmdbApi by lazy {
+        Retrofit.Builder()
+            .baseUrl("https://api.themoviedb.org/3/")
+            .client(okHttp)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+            .create(TmdbApi::class.java)
+    }
+}
