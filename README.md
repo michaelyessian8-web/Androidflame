@@ -40,35 +40,23 @@ then in FlameTV open **Server Setup**, enter `http://192.168.1.20:8000`
 (optional username/password), paste a free TMDB API key from
 <https://www.themoviedb.org/settings/api>, and press **Sync Virtual Folder**.
 
-## 2. Build the APK on ARM64 Termux
+## 2. Build the APK (GitHub Actions only)
 
-Prerequisites (ARM64-native, no x86 tools):
+Builds never run locally. Every push to `main` triggers
+`.github/workflows/build-apk.yml` on a GitHub `ubuntu-latest` runner
+(JDK 17, Android SDK platform 35, Gradle 8.9). It runs
+`./gradlew assembleDebug` and uploads **`FlameTV.apk`** as the
+`FlameTV-apk` workflow artifact (repo → Actions tab → latest run →
+Artifacts).
 
-```bash
-pkg install -y openjdk-17 git aapt2   # aapt2 = system ARM64 resource compiler
-# Android SDK command-line tools for Termux (one-time):
-mkdir -p ~/android-sdk/cmdline-tools
-# download https://dl.google.com/android/repository/commandlinetools-linux-...-linux.zip
-# unzip into ~/android-sdk/cmdline-tools/latest, then:
-export ANDROID_HOME=~/android-sdk
-yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" \
-  || sdk install platforms
-echo "sdk.dir=$ANDROID_HOME" > local.properties
-```
-
-Generate the wrapper once if `gradle/wrapper/gradle-wrapper.jar` is absent
-(`gradle wrapper --gradle-version 8.2`), then build. The Maven-published
-`aapt2` is an x86_64 binary that cannot run on Termux, so point AGP at the
-system ARM64 `aapt2`:
+Pushing a version tag (e.g. `v1.0.0`) additionally attaches `FlameTV.apk`
+to a GitHub Release:
 
 ```bash
-cd ~/flametv
-./gradlew assembleDebug -Pandroid.aapt2FromMavenOverride=$PREFIX/bin/aapt2
-# -> app/build/outputs/apk/debug/app-debug.apk
+git tag v1.0.0 && git push origin v1.0.0
 ```
 
-> The same override can be persisted by uncommenting
-> `android.aapt2FromMavenOverride=...` in `gradle.properties`.
+Download the APK from the Release (or artifact), then sideload it below.
 
 ## 3. Sideload onto the Onn 4K / 4K Pro via ADB
 
@@ -78,7 +66,7 @@ enable **Developer options → Network debugging** (shows its IP, port 5555).
 ```bash
 pkg install -y android-tools   # adb, if not already present
 adb connect <ONN_IP>:5555      # e.g. adb connect 192.168.1.50:5555
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r /storage/emulated/0/Download/FlameTV.apk
 ```
 
 Launch **FlameTV** from the TV home screen (it registers `LEANBACK_LAUNCHER`),
