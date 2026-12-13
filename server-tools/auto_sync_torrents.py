@@ -8,6 +8,10 @@ Polls ~/torrents (the virtual folder served to FlameTV) and
     resolution, then largest) is MOVED into ~/torrents as a real file
     (no symlinks) and the Download copy is removed - storage is reclaimed
     and there is exactly one copy of every episode/movie.
+  - Moves on the same filesystem are plain atomic renames: a finished
+    torrent is never copied a second time, so peak storage stays flat.
+    Across volumes (SD card / network mount) a verified staged copy is
+    used instead.
   - A file is only moved once it is provably finished: size AND mtime must
     be unchanged across polls, and every duplicate copy must be >=99.5% of
     the keeper size. Still-growing downloads are logged and left alone.
@@ -17,6 +21,11 @@ Polls ~/torrents (the virtual folder served to FlameTV) and
   - Personal videos (DCIM/Pictures/Camera/WhatsApp, IMG_/VID_/SCREEN_...
     names) and non-scene files are never touched. FlameTV.apk etc. in
     Download are ignored.
+
+The destination is the "virtual storage" FlameTV streams from. Override it
+without editing this file with FLAMETV_MEDIA_DIR (and FLAMETV_DOWNLOAD_DIR
+for the downloader's own folder) - e.g. an SD card or rclone mount, which
+keeps the phone's internal storage free.
 
 Usage:
   python3 auto_sync_torrents.py            # watch forever (default)
@@ -37,8 +46,12 @@ from datetime import datetime
 HOME = "/data/data/com.termux/files/home"
 # Canonical library home: shared storage, so the FlameTV APK's built-in
 # server can serve it directly (~/torrents is a symlink to this folder).
-DEST = "/storage/emulated/0/FlameTV"
-DOWNLOAD = "/storage/emulated/0/Download"
+# Both paths can be redirected (e.g. to an SD card or an rclone/network mount)
+# without editing this file:
+#   FLAMETV_MEDIA_DIR=/storage/XXXX-XXXX/FlameTV
+#   FLAMETV_DOWNLOAD_DIR=/storage/XXXX-XXXX/Download
+DEST = os.environ.get("FLAMETV_MEDIA_DIR", "/storage/emulated/0/FlameTV")
+DOWNLOAD = os.environ.get("FLAMETV_DOWNLOAD_DIR", "/storage/emulated/0/Download")
 PIDFILE = os.path.join(HOME, "auto_sync_torrents.pid")
 POLL_SECONDS = 30
 
@@ -154,21 +167,36 @@ def prune_empty_parents(dirpath):
 
 
 def move_file(src, dst):
-    """Move src to dst (real file in DEST) via a staged copy verified by size,
-    then atomically swapped in. Removes src and prunes empty Download dirs."""
-    if os.path.abspath(src) == os.path.abspath(dst):
+    """Move src to dst (real file in DEST) with a same-volume atomic rename,
+    so the virtual folder never needs a second full copy of the video (that
+    is what kept device storage free). Across volumes (SD card / network
+    mount) fall back to a staged copy verified by size, then swap in."""
+    src_abs = os.path.abspath(src)
+    dst_abs = os.path.abspath(dst)
+    if src_abs == dst_abs:
         return
-    size = os.path.getsize(src)
-    stage = os.path.join(DEST, ".autosync-" + os.path.basename(dst) + ".part")
+    os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+    try:
+        same_volume = os.stat(src_abs).st_dev == os.stat(os.path.dirname(dst_abs)).st_dev
+    except OSError:
+        same_volume = False
+    if same_volume:
+        os.replace(src_abs, dst_abs)
+        prune_empty_parents(os.path.dirname(src_abs))
+        return
+    size = os.path.getsize(src_abs)
+    stage = os.path.join(
+        os.path.dirname(dst_abs), ".autosync-" + os.path.basename(dst_abs) + ".part"
+    )
     if not (os.path.isfile(stage) and os.path.getsize(stage) == size):
         if os.path.exists(stage):
             os.remove(stage)
-        shutil.copyfile(src, stage)
+        shutil.copyfile(src_abs, stage)
     if os.path.getsize(stage) != size:
-        raise IOError(f"copy size mismatch for {src}")
-    os.replace(stage, dst)
-    os.remove(src)
-    prune_empty_parents(os.path.dirname(src))
+        raise IOError(f"copy size mismatch for {src_abs}")
+    os.replace(stage, dst_abs)
+    os.remove(src_abs)
+    prune_empty_parents(os.path.dirname(src_abs))
 
 
 def delete_copy(path):

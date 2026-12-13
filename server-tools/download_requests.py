@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""FlameTV download-request worker (phone/Termux side).
+
+The FlameTV APK on the phone writes one JSON request per line to
+``<virtual folder>/.requests/queue.jsonl`` when the user taps a TMDB title in
+Discover or pastes a magnet link. This worker turns those requests into real
+downloads:
+
+  1. A request that already carries a magnet/torrent URL is used directly.
+  2. Otherwise the title is matched against the RSS feeds configured in
+     ``~/flametv-automation.json`` (any feed the user is allowed to use).
+     There is deliberately NO built-in scraper or hard-coded indexer.
+  3. The chosen magnet/torrent is handed to Transmission over its loopback
+     JSON-RPC (127.0.0.1:9091 by default).
+  4. Transmission downloads straight into the virtual folder
+     (``FLAMETV_MEDIA_DIR``, default /storage/emulated/0/FlameTV), so a
+     finished video is immediately visible to FlameTV and never needs a
+     second copy on the device. Set FLAMETV_MEDIA_DIR to an SD card or a
+     network mount to keep internal storage free.
+
+The TV APK never writes this queue: only the phone install can create
+requests, so a TV cannot start downloads.
+
+Config (~/flametv-automation.json, all keys optional):
+  {
+    "media_dir": "/storage/emulated/0/FlameTV",
+    "transmission_url": "http://127.0.0.1:9091/transmission/rpc",
+    "transmission_user": "",
+    "transmission_pass": "",
+    "rss_feeds": ["https://example.test/feed.xml"],
+    "min_score": 60
+  }
+
+Environment overrides: FLAMETV_MEDIA_DIR, FLAMETV_QUEUE,
+FLAMETV_AUTOMATION_CONFIG, TRANSMISSION_URL, TRANSMISSION_USER,
+TRANSMISSION_PASS.
+
+Usage:
+  python3 download_requests.py                 # watch forever (default)
+  python3 download_requests.py --once          # one pass (ideal for cron)
+  python3 download_requests.py --add-magnet 'magnet:?xt=...' --title 'Movie'
+  python3 download_requests.py --print-config
+
+Requires (Termux): pkg install transmission
+Only loopback RPC is contacted; this worker opens no network ports.
+"""
+import base64
+import html
+import json
+import os
+import re
+import signal
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime
+
+HOME = "/data/data/com.termux/files/home"
+DEFAULT_MEDIA = os.environ.get("FLAMETV_MEDIA_DIR", "/storage/emulated/0/FlameTV")
+DEFAULT_CONFIG_PATH = os.path.join(HOME, "flametv-automation.json")
+PIDFILE = os.path.join(HOME, "download_requests.pid")
+POLL_SECONDS = 20
+RETRY_SECONDS = 6 * 60 * 60
+MAX_FEED_BYTES = 4 * 1024 * 1024
+MAGNET_RE = re.compile(r"magnet:\?[^\"'<>\s]+", re.I)
+YEAR_RE = re.compile(r"(?<![0-9])(19\d{2}|20\d{2})(?![0-9])")
+EPISODE_RE = re.compile(r"s(\d{1,2})e(\d{1,3})", re.I)
+
+_stop = False
+
+
+def _handle(signum, _frame):
+    global _stop
+    _stop = True
+
+
+def log(msg):
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            value = json.load(fh)
+        return value if isinstance(value, dict) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save_json_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def load_config():
+    config_path = os.environ.get("FLAMETV_AUTOMATION_CONFIG", DEFAULT_CONFIG_PATH)
+    cfg = {
+        "media_dir": DEFAULT_MEDIA,
+        "transmission_url": "http://127.0.0.1:9091/transmission/rpc",
+        "transmission_user": "",
+        "transmission_pass": "",
+        "rss_feeds": [],
+        "min_score": 60,
+        "use_incomplete_dir": True,
+        "incomplete_dir": None,
+    }
+    cfg.update(load_json(config_path, {}))
+    cfg["media_dir"] = os.environ.get("FLAMETV_MEDIA_DIR") or cfg["media_dir"]
+    queue = os.environ.get("FLAMETV_QUEUE") or os.path.join(
+        cfg["media_dir"], ".requests", "queue.jsonl"
+    )
+    cfg["queue"] = queue
+    cfg["status"] = os.path.join(os.path.dirname(queue), "status.json")
+    cfg["transmission_url"] = (
+        os.environ.get("TRANSMISSION_URL") or cfg["transmission_url"]
+    )
+    cfg["transmission_user"] = (
+        os.environ.get("TRANSMISSION_USER") or cfg.get("transmission_user") or ""
+    )
+    cfg["transmission_pass"] = (
+        os.environ.get("TRANSMISSION_PASS") or cfg.get("transmission_pass") or ""
+    )
+    if os.environ.get("FLAMETV_INCOMPLETE_DIR"):
+        cfg["incomplete_dir"] = os.environ["FLAMETV_INCOMPLETE_DIR"]
+    if cfg.get("use_incomplete_dir", True) and not cfg.get("incomplete_dir"):
+        # Partial downloads go to a dot-folder so the library (and both HTTP
+        # servers) never see half-written video files.
+        cfg["incomplete_dir"] = os.path.join(cfg["media_dir"], ".incoming")
+    feeds = cfg.get("rss_feeds") or []
+    if isinstance(feeds, str):
+        feeds = [feeds]
+    cfg["rss_feeds"] = [f for f in feeds if isinstance(f, str) and f.strip()]
+    try:
+        cfg["min_score"] = int(cfg.get("min_score", 60))
+    except (TypeError, ValueError):
+        cfg["min_score"] = 60
+    return cfg, config_path
+
+
+def read_queue(path):
+    if not os.path.isfile(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue  # a partially-written append: ignore that line
+            if isinstance(obj, dict) and obj.get("key") and obj.get("title"):
+                out.append(obj)
+    return out
+
+
+def should_process(status_entry, now):
+    if not status_entry:
+        return True
+    state = status_entry.get("state")
+    if state in ("downloading", "downloaded", "duplicate"):
+        return False
+    attempted = status_entry.get("at", 0)
+    try:
+        attempted = float(attempted)
+    except (TypeError, ValueError):
+        attempted = 0
+    return now - attempted >= RETRY_SECONDS
+
+
+def update_status(cfg, key, state, detail="", extra=None):
+    status = load_json(cfg["status"], {})
+    entry = dict(extra or {})
+    entry.update({"state": state, "detail": detail, "at": int(time.time())})
+    status[key] = entry
+    save_json_atomic(cfg["status"], status)
+
+
+# --------------------------------------------------------------------------
+# RSS / Atom parsing + title matching (no scraping, only user-supplied feeds)
+# --------------------------------------------------------------------------
+
+def fetch_bytes(url):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "FlameTV-Requests/1.0 (+LAN media library)"}
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:
+        return response.read(MAX_FEED_BYTES)
+
+
+def _child_text(node, names):
+    for child in node:
+        tag = child.tag.rsplit("}", 1)[-1].lower()
+        if tag in names and (child.text or "").strip():
+            return (child.text or "").strip()
+    return ""
+
+
+def parse_feed(data):
+    """Returns [{title, magnets, torrents}] from RSS 2.0 or Atom."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return []
+    entries = []
+    for node in root.iter():
+        tag = node.tag.rsplit("}", 1)[-1].lower()
+        if tag not in ("item", "entry"):
+            continue
+        title = _child_text(node, ("title",))
+        if not title:
+            continue
+        links, enclosures, texts = [], [], []
+        for child in node.iter():
+            ctag = child.tag.rsplit("}", 1)[-1].lower()
+            if ctag == "link":
+                href = (child.attrib.get("href") or "").strip()
+                text = (child.text or "").strip()
+                links.extend([x for x in (href, text) if x])
+                if text:
+                    texts.append(text)
+            elif ctag == "enclosure":
+                url = (child.attrib.get("url") or "").strip()
+                if url:
+                    enclosures.append(html.unescape(url))
+            elif ctag in ("description", "summary", "content", "encoded"):
+                if child.text:
+                    texts.append(child.text)
+        magnets, torrents = [], []
+        for value in links + enclosures + texts:
+            clean = html.unescape(value)
+            magnets.extend(MAGNET_RE.findall(clean))
+            low = clean.lower()
+            if low.startswith("magnet:"):
+                magnets.append(clean)
+            elif low.startswith(("http://", "https://")) and (
+                ".torrent" in low or "type=application/x-bittorrent" in low
+            ):
+                torrents.append(clean)
+        # de-duplicate while preserving order
+        magnets = list(dict.fromkeys(magnets))
+        torrents = list(dict.fromkeys(torrents))
+        if magnets or torrents:
+            entries.append({"title": title, "magnets": magnets, "torrents": torrents})
+    return entries
+
+
+def normalize(text):
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split())
+
+
+def score_entry(entry, request):
+    """Higher is better; -1 means definitely not this title."""
+    haystack = normalize(entry.get("title", ""))
+    wanted = normalize(request.get("title", ""))
+    if not wanted or not haystack:
+        return -1
+    if wanted in haystack:
+        base = 100
+    else:
+        words = wanted.split()
+        present = set(haystack.split())
+        ratio = sum(1 for w in words if w in present) / max(1, len(words))
+        if ratio < 0.7:
+            return -1
+        base = int(60 * ratio)
+
+    media_type = (request.get("mediaType") or "movie").lower()
+    year = request.get("year")
+    if isinstance(year, int):
+        if str(year) in haystack:
+            base += 20
+        else:
+            found = YEAR_RE.search(haystack)
+            if media_type == "movie" and found and abs(int(found.group(1)) - year) > 1:
+                return -1
+
+    if media_type == "tv":
+        season = request.get("season")
+        episode = request.get("episode")
+        found = EPISODE_RE.search(haystack)
+        if season is not None and episode is not None:
+            if found:
+                if int(found.group(1)) == int(season) and int(found.group(2)) == int(episode):
+                    base += 80
+                else:
+                    return -1
+            else:
+                season_pack = re.search(rf"s{int(season):02d}(?!e\d)", haystack)
+                if season_pack:
+                    base += 30
+                else:
+                    base += 5
+        elif season is not None:
+            if re.search(rf"s{int(season):02d}(?!e\d)", haystack) or (
+                f"season {int(season)}" in haystack
+            ):
+                base += 40
+            else:
+                base += 5
+
+    for bonus, token in enumerate(("2160p", "1080p", "720p", "480p")):
+        if token in haystack:
+            base += (4 - bonus) * 2
+            break
+    return base
+
+
+def best_link(entries, request, min_score):
+    scored = []
+    for entry in entries:
+        value = score_entry(entry, request)
+        if value < min_score:
+            continue
+        link = (entry.get("magnets") or entry.get("torrents") or [""])[0]
+        if not link:
+            continue
+        scored.append(
+            (value, 1 if entry.get("magnets") else 0, entry.get("title", ""), link)
+        )
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    return scored[0]
+
+
+# --------------------------------------------------------------------------
+# Transmission RPC (loopback only by default)
+# --------------------------------------------------------------------------
+
+class TransmissionError(RuntimeError):
+    pass
+
+
+class Transmission:
+    def __init__(self, url, user="", password=""):
+        self.url = url
+        self.user = user
+        self.password = password
+        self.session = ""
+
+    def _post(self, payload, retries=2):
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "FlameTV-Requests/1.0",
+        }
+        if self.session:
+            headers["X-Transmission-Session-Id"] = self.session
+        if self.user or self.password:
+            token = base64.b64encode(
+                f"{self.user}:{self.password}".encode("utf-8")
+            ).decode("ascii")
+            headers["Authorization"] = "Basic " + token
+        body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            self.url, data=body, headers=headers, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            if error.code == 409 and retries > 0:
+                session = error.headers.get("X-Transmission-Session-Id")
+                if session:
+                    self.session = session
+                    return self._post(payload, retries - 1)
+            raise
+
+    def session_get(self):
+        return self._post({"method": "session-get", "arguments": {}})
+
+    def session_set(self, arguments):
+        return self._post({"method": "session-set", "arguments": arguments})
+
+    def add(self, link, download_dir):
+        if not link.lower().startswith(("magnet:", "http://", "https://")):
+            raise TransmissionError("refusing unsupported link scheme")
+        response = self._post(
+            {
+                "method": "torrent-add",
+                "arguments": {
+                    "filename": link,
+                    "download-dir": download_dir,
+                    "paused": False,
+                },
+            }
+        )
+        result = response.get("result")
+        arguments = response.get("arguments") or {}
+        if "torrent-duplicate" in arguments:
+            return "duplicate", arguments.get("torrent-duplicate") or {}
+        if "torrent-added" in arguments:
+            return "added", arguments.get("torrent-added") or {}
+        if result != "success":
+            raise TransmissionError(result or "unknown Transmission error")
+        return "added", {}
+
+    def torrents(self, hashes):
+        """Look up torrents by hash (used to mark finished requests Ready)."""
+        if not hashes:
+            return []
+        response = self._post(
+            {
+                "method": "torrent-get",
+                "arguments": {
+                    "fields": ["hashString", "percentDone", "status", "name"],
+                    "ids": sorted(hashes),
+                },
+            }
+        )
+        return (response.get("arguments") or {}).get("torrents") or []
+
+
+# --------------------------------------------------------------------------
+# Worker
+# --------------------------------------------------------------------------
+
+def resolve_request(request, cfg, feed_cache, transmission):
+    if request.get("magnet"):
+        link = request["magnet"].strip()
+        detail = "magnet supplied with the request"
+    elif request.get("torrentUrl"):
+        link = request["torrentUrl"].strip()
+        detail = "torrent URL supplied with the request"
+    else:
+        feeds = cfg.get("rss_feeds") or []
+        if not feeds:
+            update_status(
+                cfg, request["key"], "no-source",
+                "add feeds to rss_feeds in ~/flametv-automation.json "
+                "or paste a magnet in Discover",
+            )
+            return "no-source"
+        entries = []
+        for feed in feeds:
+            if feed not in feed_cache:
+                try:
+                    feed_cache[feed] = parse_feed(fetch_bytes(feed))
+                    log(f"feed loaded: {feed} ({len(feed_cache[feed])} item(s))")
+                except Exception as error:  # noqa: BLE001 - one bad feed must not stop the rest
+                    log(f"feed failed: {feed}: {error}")
+                    feed_cache[feed] = []
+            entries.extend(feed_cache[feed])
+        if not entries:
+            update_status(cfg, request["key"], "no-source", "no usable RSS items")
+            return "no-source"
+        best = best_link(entries, request, cfg["min_score"])
+        if not best:
+            update_status(
+                cfg, request["key"], "no-source",
+                "no RSS item matched the title closely enough",
+            )
+            return "no-source"
+        value, _is_magnet, title, link = best
+        detail = f"RSS match score {value}: {title}"
+
+    result, info = transmission.add(link, cfg["media_dir"])
+    state = "duplicate" if result == "duplicate" else "downloading"
+    entry = {
+        "state": state,
+        "detail": detail,
+        "at": int(time.time()),
+    }
+    torrent_hash = (info or {}).get("hashString")
+    if torrent_hash:
+        entry["hashString"] = torrent_hash
+    update_status(cfg, request["key"], state, detail, extra=entry)
+    return state
+
+
+def refresh_finished(cfg, transmission):
+    """Mark requests Ready once Transmission reports 100% (or seeding).
+
+    Without this the badge would stay on ``downloading`` forever even after
+    the finished file appears in the virtual folder.
+    """
+    status = load_json(cfg["status"], {})
+    tracked = {
+        key: entry.get("hashString")
+        for key, entry in status.items()
+        if entry.get("state") in ("downloading", "duplicate") and entry.get("hashString")
+    }
+    if not tracked:
+        return
+    found = {
+        torrent.get("hashString"): torrent
+        for torrent in transmission.torrents(set(tracked.values()))
+    }
+    changed = False
+    for key, torrent_hash in tracked.items():
+        torrent = found.get(torrent_hash)
+        if not torrent:
+            continue
+        try:
+            percent = float(torrent.get("percentDone") or 0.0)
+        except (TypeError, ValueError):
+            percent = 0.0
+        # 6 == TR_STATUS_SEED (complete and sharing); percentDone covers
+        # clients that stop seeding immediately.
+        if percent >= 1.0 or torrent.get("status") == 6:
+            entry = status.get(key) or {}
+            entry["state"] = "downloaded"
+            entry["detail"] = "finished: " + str(torrent.get("name") or "")
+            entry["at"] = int(time.time())
+            status[key] = entry
+            changed = True
+    if changed:
+        save_json_atomic(cfg["status"], status)
+
+
+def configure_session(transmission, cfg):
+    """Point Transmission at the virtual folder and keep partial files in a
+    hidden dot-folder instead of inside the library that FlameTV serves."""
+    if not cfg.get("use_incomplete_dir", True):
+        return
+    incomplete = cfg["incomplete_dir"]
+    try:
+        os.makedirs(incomplete, exist_ok=True)
+        current = transmission.session_get()
+        args = current.get("arguments") or {}
+        want = {
+            "incomplete-dir": incomplete,
+            "incomplete-dir-enabled": True,
+            "download-dir": cfg["media_dir"],
+        }
+        if any(args.get(key) != value for key, value in want.items()):
+            transmission.session_set(want)
+            log(
+                f"transmission session: download-dir={cfg['media_dir']} "
+                f"incomplete-dir={incomplete}"
+            )
+    except Exception as error:  # noqa: BLE001 - optional convenience
+        log(f"could not configure transmission session: {error}")
+
+
+def run_once(cfg):
+    os.makedirs(os.path.dirname(cfg["queue"]), exist_ok=True)
+    status = load_json(cfg["status"], {})
+    now = time.time()
+    requests = read_queue(cfg["queue"])
+    pending = [r for r in requests if should_process(status.get(r["key"]), now)]
+    if not pending and not requests:
+        return 0
+    transmission = Transmission(
+        cfg["transmission_url"],
+        cfg.get("transmission_user", ""),
+        cfg.get("transmission_pass", ""),
+    )
+    try:
+        configure_session(transmission, cfg)
+    except Exception as error:  # noqa: BLE001 - never block new requests
+        log(f"session configuration failed: {error}")
+    try:
+        refresh_finished(cfg, transmission)
+    except Exception as error:  # noqa: BLE001 - never block new requests
+        log(f"status refresh failed: {error}")
+    if not pending:
+        return 0
+    feed_cache = {}
+    handled = 0
+    for request in pending:
+        label = request.get("title", "?")
+        if request.get("mediaType") == "tv" and request.get("season") is not None:
+            label += f" S{int(request['season']):02d}"
+            if request.get("episode") is not None:
+                label += f"E{int(request['episode']):02d}"
+        try:
+            state = resolve_request(request, cfg, feed_cache, transmission)
+            log(f"{state:11s} {label}")
+            handled += 1
+        except Exception as error:  # noqa: BLE001 - report and continue the queue
+            update_status(cfg, request["key"], "error", str(error))
+            log(f"ERROR       {label}: {error}")
+    return handled
+
+
+def acquire_pidfile():
+    if os.path.exists(PIDFILE):
+        try:
+            with open(PIDFILE, encoding="utf-8") as fh:
+                old = int(fh.read().strip())
+            os.kill(old, 0)
+            log(f"already running (pid {old})")
+            return False
+        except (OSError, ValueError):
+            pass
+    with open(PIDFILE, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    return True
+
+
+def release_pidfile():
+    try:
+        with open(PIDFILE, encoding="utf-8") as fh:
+            if int(fh.read().strip()) == os.getpid():
+                os.remove(PIDFILE)
+    except (OSError, ValueError):
+        pass
+
+
+def add_manual_magnet(cfg, link, title):
+    transmission = Transmission(
+        cfg["transmission_url"],
+        cfg.get("transmission_user", ""),
+        cfg.get("transmission_pass", ""),
+    )
+    result, info = transmission.add(link, cfg["media_dir"])
+    log(f"{result}: {title or 'manual download'} -> {cfg['media_dir']}")
+    return 0
+
+
+def main():
+    cfg, config_path = load_config()
+    args = sys.argv[1:]
+
+    if "--print-config" in args:
+        printable = dict(cfg)
+        printable["config_path"] = config_path
+        print(json.dumps(printable, indent=2))
+        return 0
+
+    if "--add-magnet" in args:
+        try:
+            link = args[args.index("--add-magnet") + 1]
+        except IndexError:
+            print("--add-magnet needs a magnet: or http(s) link", file=sys.stderr)
+            return 2
+        title = ""
+        if "--title" in args:
+            try:
+                title = args[args.index("--title") + 1]
+            except IndexError:
+                pass
+        return add_manual_magnet(cfg, link, title)
+
+    os.makedirs(cfg["media_dir"], exist_ok=True)
+    os.makedirs(os.path.dirname(cfg["queue"]), exist_ok=True)
+
+    if "--once" in args:
+        handled = run_once(cfg)
+        log(f"one-shot pass done ({handled} request(s) processed)")
+        return 0
+
+    signal.signal(signal.SIGTERM, _handle)
+    signal.signal(signal.SIGINT, _handle)
+    if not acquire_pidfile():
+        return 1
+    log(
+        f"download-request worker started (pid {os.getpid()}); "
+        f"queue={cfg['queue']} media_dir={cfg['media_dir']}"
+    )
+    try:
+        while not _stop:
+            try:
+                run_once(cfg)
+            except Exception as error:  # noqa: BLE001 - keep the worker alive
+                log(f"pass failed: {error}")
+            for _ in range(POLL_SECONDS):
+                if _stop:
+                    break
+                time.sleep(1)
+    finally:
+        release_pidfile()
+    log("download-request worker stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

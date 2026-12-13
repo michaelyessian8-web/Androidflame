@@ -61,6 +61,8 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
     sh "$HOME/start_auto_sync.sh" 2>/dev/null || echo "  auto-sync starter not found"
 [ -n "$HERE" ] && [ -f "$HERE/start_media_server.sh" ] && sh "$HERE/start_media_server.sh" || \
     sh "$HOME/start_media_server.sh" 2>/dev/null || echo "  media server starter not found"
+[ -n "$HERE" ] && [ -f "$HERE/start_download_requests.sh" ] && sh "$HERE/start_download_requests.sh" || \
+    sh "$HOME/start_download_requests.sh" 2>/dev/null || echo "  download-request starter not found"
 python3 - <<'EOF' 2>/dev/null || echo "  (port probe unavailable)"
 import socket
 # Servers bind the LAN IP (not 0.0.0.0/loopback), so probe every local

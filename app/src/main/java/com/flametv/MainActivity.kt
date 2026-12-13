@@ -47,7 +47,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.flametv.data.database.MediaItemEntity
+import com.flametv.automation.DeviceRole
 import com.flametv.ui.LibraryViewModel
+import com.flametv.ui.screen.DiscoverScreen
 import com.flametv.ui.screen.DetailsScreen
 import com.flametv.ui.screen.HomeScreen
 import com.flametv.ui.screen.LibraryScreen
@@ -75,13 +77,18 @@ class MainActivity : ComponentActivity() {
 
 private data class RailDestination(val route: String, val label: String, val glyph: String)
 
-private val railDestinations = listOf(
-    RailDestination("search", "Search", "⌕"),
-    RailDestination("home", "Home", "⌂"),
-    RailDestination("movies", "Movies", "▦"),
-    RailDestination("tv", "TV Shows", "▤"),
-    RailDestination("settings", "Server Setup", "⚙")
-)
+/**
+ * Discover is deliberately absent on a TV: download requests and automation
+ * are a phone/host responsibility, so the TV APK cannot start a download.
+ */
+private fun railDestinationsFor(isTelevision: Boolean): List<RailDestination> = buildList {
+    add(RailDestination("search", "Search", "⌕"))
+    add(RailDestination("home", "Home", "⌂"))
+    if (!isTelevision) add(RailDestination("discover", "Discover", "✦"))
+    add(RailDestination("movies", "Movies", "▦"))
+    add(RailDestination("tv", "TV Shows", "▤"))
+    add(RailDestination("settings", "Server Setup", "⚙"))
+}
 
 @Composable
 private fun FlameTvApp() {
@@ -127,6 +134,9 @@ private fun FlameTvApp() {
     val configuration = LocalConfiguration.current
     val isTv = (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
     val largeScreen = isTv || configuration.screenWidthDp >= 600
+    val appContext = LocalContext.current
+    val isTelevision = remember(appContext) { DeviceRole.isTelevision(appContext) }
+    val destinations = remember(isTelevision) { railDestinationsFor(isTelevision) }
     val onSelectDest: (String) -> Unit = { dest ->
         navController.navigate(dest) {
             popUpTo("home") { saveState = true }
@@ -138,7 +148,11 @@ private fun FlameTvApp() {
     Column(Modifier.fillMaxSize().background(BackgroundBlack)) {
         Row(Modifier.weight(1f).fillMaxWidth()) {
             if (!isPlayer && largeScreen) {
-                NavigationRail(currentRoute = currentRoute, onSelect = onSelectDest)
+                NavigationRail(
+                    currentRoute = currentRoute,
+                    destinations = destinations,
+                    onSelect = onSelectDest
+                )
             }
             NavHost(
             navController = navController,
@@ -158,6 +172,11 @@ private fun FlameTvApp() {
             composable("tv") {
                 val episodes by viewModel.episodes.collectAsState()
                 LibraryScreen("TV Shows", episodes, isShows = true, onOpenDetails = ::openDetails)
+            }
+            composable("discover") {
+                // Reachable from the phone rail. The screen itself also refuses
+                // to queue anything when it is running on a TV.
+                DiscoverScreen(viewModel = viewModel)
             }
             composable("settings") {
                 ServerSetupScreen(viewModel = viewModel)
@@ -189,7 +208,11 @@ private fun FlameTvApp() {
         }
         }
         if (!isPlayer && !largeScreen) {
-            BottomNavBar(currentRoute = currentRoute, onSelect = onSelectDest)
+            BottomNavBar(
+                currentRoute = currentRoute,
+                destinations = destinations,
+                onSelect = onSelectDest
+            )
         }
     }
 
@@ -236,7 +259,11 @@ private fun FlameTvApp() {
 }
 
 @Composable
-private fun NavigationRail(currentRoute: String, onSelect: (String) -> Unit) {
+private fun NavigationRail(
+    currentRoute: String,
+    destinations: List<RailDestination>,
+    onSelect: (String) -> Unit
+) {
     Column(
         Modifier.width(104.dp).fillMaxSize().background(Color(0xFF0E0E12))
             .padding(top = 28.dp),
@@ -246,7 +273,7 @@ private fun NavigationRail(currentRoute: String, onSelect: (String) -> Unit) {
         Text("FLAME", color = FlameRed, fontSize = 17.sp, fontWeight = FontWeight.Bold)
         Text("TV", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(bottom = 26.dp))
-        railDestinations.forEach { dest ->
+        destinations.forEach { dest ->
             RailItem(
                 glyph = dest.glyph,
                 label = dest.label,
@@ -259,11 +286,15 @@ private fun NavigationRail(currentRoute: String, onSelect: (String) -> Unit) {
 
 /** Phone portrait navigation: bottom bar (same destinations as the TV rail). */
 @Composable
-private fun BottomNavBar(currentRoute: String, onSelect: (String) -> Unit) {
+private fun BottomNavBar(
+    currentRoute: String,
+    destinations: List<RailDestination>,
+    onSelect: (String) -> Unit
+) {
     Row(
         Modifier.fillMaxWidth().background(Color(0xFF0E0E12)).padding(vertical = 6.dp)
     ) {
-        railDestinations.forEach { dest ->
+        destinations.forEach { dest ->
             val selected = currentRoute == dest.route ||
                 (dest.route == "tv" && currentRoute.startsWith("details"))
             Column(

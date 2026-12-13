@@ -26,10 +26,13 @@ Usage:
 import argparse
 import base64
 import hmac
+import html
 import os
 import sys
+import urllib.parse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 
 class RangeRequestHandler(SimpleHTTPRequestHandler):
@@ -91,6 +94,12 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         # TVs can download it without a password prompt. Videos stay gated.
         p = self.path.split("?", 1)[0].rstrip("/")
         return p.rsplit("/", 1)[-1].lower() == "flametv.apk"
+
+    def _is_hidden_path(self):
+        # The download queue lives in a dot-folder (.requests) and can contain
+        # magnet links. Never serve it, even when the server is unauthenticated.
+        path = unquote(self.path.split("?", 1)[0])
+        return any(part.startswith(".") for part in path.split("/") if part)
 
     def _require_auth(self):
         if self._is_apk_path():
@@ -209,6 +218,9 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") == "/download":
             self._download_page(True)
             return
+        if self._is_hidden_path():
+            self.send_error(404)
+            return
         if self._require_auth():
             super().do_GET()
 
@@ -216,8 +228,46 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") == "/download":
             self._download_page(False)
             return
+        if self._is_hidden_path():
+            self.send_error(404)
+            return
         if self._require_auth():
             super().do_HEAD()
+
+    def list_directory(self, path):
+        # Same relative-href listing as stdlib, but dot entries (the private
+        # .requests queue) are never shown. Files are still denied by
+        # _is_hidden_path even if a client guesses the name.
+        try:
+            names = sorted(
+                (n for n in os.listdir(path) if not n.startswith(".")),
+                key=str.lower,
+            )
+        except OSError:
+            self.send_error(404, "No permission to list directory")
+            return None
+        display = html.escape(unquote(self.path.split("?", 1)[0]))
+        rows = [
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">",
+            f"<title>Directory listing for {display}</title>",
+            "<style>body{background:#111;color:#eee;font-family:sans-serif}"
+            "a{color:#8ab4f8}</style></head><body>",
+            f"<h2>Directory listing for {display}</h2><hr><ul>",
+        ]
+        for name in names:
+            is_dir = os.path.isdir(os.path.join(path, name))
+            href = urllib.parse.quote(name) + ("/" if is_dir else "")
+            label = html.escape(name) + ("/" if is_dir else "")
+            rows.append(f'<li><a href="{href}">{label}</a></li>')
+        rows.append("</ul><hr></body></html>")
+        body = "\n".join(rows).encode("utf-8", "surrogateescape")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        return None
 
 
 def load_password(args):

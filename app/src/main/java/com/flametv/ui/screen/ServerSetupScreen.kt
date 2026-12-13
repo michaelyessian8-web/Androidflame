@@ -40,6 +40,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.flametv.automation.DeviceRole
+import com.flametv.automation.DownloadRequests
 import com.flametv.data.repository.ServerSettings
 import com.flametv.server.MediaServerService
 import com.flametv.ui.LibraryViewModel
@@ -73,6 +75,13 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
         } catch (e: Exception) {
             "?"
         }
+    }
+    val isTelevision = remember(context) { DeviceRole.isTelevision(context) }
+    var queuedRequests by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        queuedRequests = runCatching {
+            DownloadRequests.requests(context).size
+        }.getOrDefault(0)
     }
 
     var serverUrl by remember { mutableStateOf("") }
@@ -271,6 +280,61 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
                 "for every app). " + updateStatus.ifBlank { "Install once - updates arrive by themselves." },
             color = TextSecondary, fontSize = 13.sp, lineHeight = 20.sp
         )
+
+        // Downloads / automation role ---------------------------------------
+        Text(
+            "Downloads (phone automation)",
+            color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold
+        )
+        Box(
+            Modifier.fillMaxWidth()
+                .background(Color(0xFF0E0E12), androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
+                .padding(18.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (isTelevision) {
+                    Text(
+                        "Blocked on this TV",
+                        color = FlameRed, fontSize = 16.sp, fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        DeviceRole.automationBlockedReason() + " Use Discover on the " +
+                            "phone to queue titles; the phone downloads them into the " +
+                            "virtual folder and this TV sees them on the next sync.",
+                        color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp
+                    )
+                } else {
+                    Text(
+                        "Phone automation active · $queuedRequests request(s) queued",
+                        color = Color(0xFF8BC34A), fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Discover on this phone queues TMDB titles in a hidden " +
+                            "queue inside the virtual folder. The Termux helper " +
+                            "(server-tools/download_requests.py) matches them against " +
+                            "RSS feeds you configure, or uses a magnet/torrent link you " +
+                            "paste, and Transmission downloads straight into " +
+                            "/storage/emulated/0/FlameTV.",
+                        color = TextSecondary, fontSize = 13.sp, lineHeight = 19.sp
+                    )
+                    Text(
+                        "Storage: downloads land directly in the virtual folder and " +
+                            "finished files are moved with an atomic rename, so no " +
+                            "second copy is ever needed. To keep internal storage " +
+                            "completely free, set FLAMETV_MEDIA_DIR to an SD-card or " +
+                            "network mount before starting the helper.",
+                        color = TextSecondary, fontSize = 13.sp, lineHeight = 19.sp
+                    )
+                    Text(
+                        "One-time Termux setup: pkg install transmission, then run " +
+                            "~/server-tools/start_download_requests.sh (it only talks " +
+                            "to Transmission on 127.0.0.1 - never exposed to the internet).",
+                        color = TextSecondary, fontSize = 13.sp, lineHeight = 19.sp
+                    )
+                }
+            }
+        }
 
         // Artwork (optional) -------------------------------------------------
         ServerField(

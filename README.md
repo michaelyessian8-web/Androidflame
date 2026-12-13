@@ -8,10 +8,10 @@ streams via HTTP Range requests, and Coil's poster cache is hard-capped at
 **30 MB disk**. Room stores only URLs, parsed titles, TMDB text/art URLs,
 and watch progress.
 
-- D-pad first UI: navigation rail (Search, Home, Movies, TV Shows, Server Setup),
-  featured hero, horizontal `TvLazyRow` carousels (Continue Watching with progress
-  bars, Recently Added, Movies, TV Shows), detail screens with season selector +
-  episode list, full-screen player.
+- D-pad first UI: navigation rail (Search, Home, Discover on phones, Movies,
+  TV Shows, Server Setup), featured hero, horizontal `TvLazyRow` carousels
+  (Continue Watching with progress bars, Recently Added, Movies, TV Shows),
+  detail screens with season selector + episode list, full-screen player.
 - Torrent filename parser: `Severance.S02E01.1080p.WEB-DL.x265.mkv` →
   Title *Severance*, S2 E1; scene tags stripped; movies vs. episodes classified.
 - TMDB: free API key (stored in DataStore) fetches posters, backdrops, synopses,
@@ -102,6 +102,20 @@ FlameTV is designed to be install-and-watch, permanently:
    `server-tools/auto_sync_torrents.py` finalizes finished downloads into
    the folder (one copy kept, duplicates removed, subtitle sidecars moved
    along). Both are hooked into Termux:Boot by `start_auto_sync.sh`.
+   Moves on the same filesystem are atomic renames, so a finished torrent
+   is never copied a second time.
+2b. **Phone-side download automation (optional, v1.4.0+).** The phone app's
+   **Discover** tab browses TMDB trending/popular titles and writes a
+   request into a hidden queue (`<library>/.requests/queue.jsonl`). The
+   Termux worker `server-tools/download_requests.py` resolves each request
+   from RSS feeds you configure (or a magnet/torrent URL you paste) and
+   sends it to Transmission, which downloads **directly into the virtual
+   folder**. No scraper or hard-coded indexer is included — point it only
+   at sources you are allowed to use. The TV APK has no Discover tab and
+   refuses every queue write, so a TV can never start a download.
+   To keep the phone's internal storage free, set `FLAMETV_MEDIA_DIR` to
+   an SD-card or network mount before starting the worker; the library is
+   then stored there and streamed over the LAN as usual.
 3. **GitHub Codespaces (cloud dev only).** `.devcontainer/` spins up a
    cloud environment; run `.devcontainer/serve.sh` and forward port 8000.
    Codespaces auto-stop when idle and their storage is wiped when deleted,
@@ -117,6 +131,34 @@ FlameTV is designed to be install-and-watch, permanently:
    with one tap on the system installer — Android requires that final
    confirmation for every app, so install FlameTV once and updates arrive
    by themselves after that.
+
+## Automatic downloads (phone only)
+
+The phone app can queue a title; the TV cannot. One-time Termux setup:
+
+```bash
+pkg install -y transmission
+transmission-daemon                      # loopback RPC on 127.0.0.1:9091
+cp ~/server-tools/flametv-automation.example.json ~/flametv-automation.json
+# edit the "rss_feeds" list (feeds you are allowed to use), then:
+sh ~/server-tools/start_download_requests.sh
+```
+
+- Open **Discover** on the phone, tap a poster, or paste a magnet /
+  `.torrent` URL into the queue panel.
+- `download_requests.py` matches the request against the RSS feeds, or uses
+  the pasted link, and adds it to Transmission with
+  `download-dir=<virtual folder>`.
+- Finished files are served immediately; `auto_sync_torrents.py` removes
+  duplicate copies and moves sidecar subtitles.
+- Storage: set `FLAMETV_MEDIA_DIR=/path/to/mount` (SD card or network
+  mount) before starting both scripts to keep internal storage free.
+- Partial downloads land in `<media_dir>/.incoming` (Transmission's
+  incomplete-dir) until finished, so FlameTV's servers never show
+  half-written videos.
+- TV blocking: no Discover nav item on Android TV, no queue writes from the
+  TV build, and Server Setup says "Blocked on this TV". Only the phone can
+  create requests.
 
 ## Security model
 
@@ -155,6 +197,11 @@ to `0.0.0.0` and must never be port-forwarded to the internet:
   a temp file, SHA-256-verified against the release asset digest when
   published, and only then offered to the system installer. A
   tampered or truncated APK is discarded, never installed.
+- **The download queue is private**: `.requests/` lives inside the
+  library folder, but both HTTP servers reject every dot-prefixed path
+  segment (404) and hide dot entries from listings, so a queued magnet
+  link is never served. The Termux worker only contacts Transmission on
+  loopback and opens no ports.
 
 Residual risk, honestly: LAN streaming is plain HTTP, so on an
 untrusted/shared Wi-Fi a sniffing attacker on that network could see

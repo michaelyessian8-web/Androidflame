@@ -3,8 +3,14 @@ package com.flametv.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.flametv.automation.DeviceRole
+import com.flametv.automation.DownloadRequest
+import com.flametv.automation.DownloadRequests
+import com.flametv.automation.EnqueueResult
 import com.flametv.data.database.FlameDatabase
 import com.flametv.data.database.MediaItemEntity
+import com.flametv.data.network.TmdbClient
+import com.flametv.data.network.TmdbItem
 import com.flametv.data.repository.MediaRepository
 import com.flametv.data.repository.PreferencesRepository
 import com.flametv.data.repository.ServerSettings
@@ -49,6 +55,33 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     val syncStatus: StateFlow<String> = _syncStatus
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing
+
+    // ---- TMDB Discover + phone-side download request queue ----------------
+    private val _discoverRows = MutableStateFlow<List<DiscoverRow>>(emptyList())
+    val discoverRows: StateFlow<List<DiscoverRow>> = _discoverRows
+
+    private val _discoverSearchResults = MutableStateFlow<List<TmdbItem>>(emptyList())
+    val discoverSearchResults: StateFlow<List<TmdbItem>> = _discoverSearchResults
+
+    private val _discoverStatus = MutableStateFlow("")
+    val discoverStatus: StateFlow<String> = _discoverStatus
+
+    private val _discoverLoading = MutableStateFlow(false)
+    val discoverLoading: StateFlow<Boolean> = _discoverLoading
+
+    private val _requestedKeys = MutableStateFlow<Set<String>>(emptySet())
+    val requestedKeys: StateFlow<Set<String>> = _requestedKeys
+
+    private val _requestStates = MutableStateFlow<Map<String, String>>(emptyMap())
+    val requestStates: StateFlow<Map<String, String>> = _requestStates
+
+    private val _requestMessage = MutableStateFlow("")
+    val requestMessage: StateFlow<String> = _requestMessage
+
+    init {
+        // Keep the Discover "Requested" markers correct after a restart.
+        refreshRequestQueue()
+    }
 
     private val _latestRelease = MutableStateFlow<ReleaseInfo?>(null)
     val latestRelease: StateFlow<ReleaseInfo?> = _latestRelease
@@ -106,6 +139,169 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     suspend fun hostServerEnabled(): Boolean = preferences.hostServerEnabled.first()
+
+    // ---- Discover / request queue ----------------------------------------
+
+    /** Reads the queue + helper status file so the UI can show Requested/
+     *  Downloading/Ready without holding the file open. */
+    fun refreshRequestQueue() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshRequestQueueNow()
+        }
+    }
+
+    private suspend fun refreshRequestQueueNow() {
+        val app = getApplication<Application>()
+        _requestedKeys.value = DownloadRequests.pendingKeys(app)
+        _requestStates.value = DownloadRequests.statuses(app)
+    }
+
+    /**
+     * Loads TMDB's trending/popular rows. Only metadata is fetched - no video
+     * bytes, no device storage. Missing rows are simply omitted when a TMDB
+     * call fails, so a flaky network does not blank the whole screen.
+     */
+    fun loadDiscover() {
+        if (_discoverLoading.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _discoverLoading.value = true
+            _discoverStatus.value = "Loading trending titles…"
+            try {
+                val key = preferences.settings.first().tmdbApiKey.trim()
+                if (key.isBlank()) {
+                    _discoverStatus.value =
+                        "Add your free TMDB API key in Server Setup to browse titles."
+                    return@launch
+                }
+                val rows = ArrayList<DiscoverRow>()
+                suspend fun add(
+                    title: String,
+                    mediaType: String,
+                    block: suspend () -> List<TmdbItem>
+                ) {
+                    runCatching { block() }.getOrNull()
+                        ?.filter { it.id != 0 && it.displayTitle.isNotBlank() }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { rows.add(DiscoverRow(title, mediaType, it)) }
+                }
+                add("Trending Movies", "movie") {
+                    TmdbClient.api.trendingMovies(key).results
+                }
+                add("Trending TV Shows", "tv") {
+                    TmdbClient.api.trendingTv(key).results
+                }
+                add("Popular Movies", "movie") {
+                    TmdbClient.api.popularMovies(key).results
+                }
+                add("Popular TV Shows", "tv") {
+                    TmdbClient.api.popularTv(key).results
+                }
+                _discoverRows.value = rows
+                _discoverStatus.value = if (rows.isEmpty()) {
+                    "TMDB returned no titles. Check the API key and your connection."
+                } else {
+                    "Tap a poster on the phone to add it to the download queue."
+                }
+            } catch (e: Exception) {
+                _discoverStatus.value = "Could not load TMDB: ${e.message}"
+            } finally {
+                _discoverLoading.value = false
+            }
+        }
+    }
+
+    /** Remote TMDB search (library files also have their own local Search). */
+    fun searchTmdb(query: String) {
+        val q = query.trim()
+        if (q.isBlank()) {
+            _discoverStatus.value = "Type a title to search TMDB."
+            return
+        }
+        if (_discoverLoading.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _discoverLoading.value = true
+            _discoverStatus.value = "Searching TMDB for “$q”…"
+            try {
+                val key = preferences.settings.first().tmdbApiKey.trim()
+                if (key.isBlank()) {
+                    _discoverStatus.value =
+                        "Add your free TMDB API key in Server Setup to search titles."
+                    return@launch
+                }
+                val hits = TmdbClient.api.searchMulti(key, q).results
+                    .filter { it.mediaType == "movie" || it.mediaType == "tv" }
+                    .filter { it.id != 0 && it.displayTitle.isNotBlank() }
+                    .take(30)
+                _discoverSearchResults.value = hits
+                _discoverStatus.value = if (hits.isEmpty()) {
+                    "No TMDB matches for “$q”."
+                } else {
+                    "${hits.size} match(es) for “$q”."
+                }
+            } catch (e: Exception) {
+                _discoverStatus.value = "TMDB search failed: ${e.message}"
+            } finally {
+                _discoverLoading.value = false
+            }
+        }
+    }
+
+    /** Phone-only: queue a TMDB title for the Termux downloader. */
+    fun requestTitle(item: TmdbItem, mediaType: String) {
+        val app = getApplication<Application>()
+        if (!DeviceRole.canManageDownloads(app)) {
+            _requestMessage.value = DeviceRole.automationBlockedReason()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = DownloadRequests.enqueue(
+                app,
+                DownloadRequest.fromTmdb(item, mediaType)
+            )
+            _requestMessage.value = describe(result, item.displayTitle)
+            if (result == EnqueueResult.QUEUED || result == EnqueueResult.DUPLICATE) {
+                refreshRequestQueueNow()
+            }
+        }
+    }
+
+    /** Phone-only: queue a magnet or .torrent URL that the user supplied. */
+    fun requestMagnet(title: String, link: String) {
+        val app = getApplication<Application>()
+        if (!DeviceRole.canManageDownloads(app)) {
+            _requestMessage.value = DeviceRole.automationBlockedReason()
+            return
+        }
+        val clean = link.trim()
+        if (!(clean.startsWith("magnet:", ignoreCase = true) ||
+                clean.startsWith("http://", ignoreCase = true) ||
+                clean.startsWith("https://", ignoreCase = true))
+        ) {
+            _requestMessage.value =
+                "Paste a magnet: link or an http(s) .torrent URL."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = DownloadRequests.enqueue(
+                app,
+                DownloadRequest.fromMagnet(title, clean)
+            )
+            _requestMessage.value = describe(result, title.ifBlank { "this download" })
+            if (result == EnqueueResult.QUEUED || result == EnqueueResult.DUPLICATE) {
+                refreshRequestQueueNow()
+            }
+        }
+    }
+
+    private fun describe(result: EnqueueResult, title: String): String = when (result) {
+        EnqueueResult.QUEUED ->
+            "Queued “$title”. The phone downloader will fetch it into the virtual folder."
+        EnqueueResult.DUPLICATE ->
+            "“$title” is already in the download queue."
+        EnqueueResult.BLOCKED -> DeviceRole.automationBlockedReason()
+        EnqueueResult.ERROR ->
+            "Could not write the queue. Grant file access in Server Setup, then try again."
+    }
 
     /** One sync attempt. Returns the indexed count; throws on failure. */
     private suspend fun performSync(settings: ServerSettings, mirrorForHosting: Boolean): Int {
@@ -338,3 +534,15 @@ fun groupedShows(items: List<MediaItemEntity>): List<MediaItemEntity> =
     items.filter { it.isTv }.groupBy { it.showKey }
         .values.map { group -> group.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).first() }
         .sortedBy { it.title.lowercase() }
+
+/** One horizontal Discover row: TMDB results plus the media type to queue. */
+data class DiscoverRow(
+    val title: String,
+    val mediaType: String,
+    val items: List<TmdbItem>
+)
+
+/** Case/punctuation-insensitive title key used to match a TMDB result to a
+ *  file that is already in the library. */
+fun normalizedTitle(value: String): String =
+    value.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()

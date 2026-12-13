@@ -191,6 +191,13 @@ class EmbeddedHttpServer(
             sendText(405, "Method Not Allowed", "Method Not Allowed")
             return
         }
+        // Hidden paths (e.g. the .requests download queue, which can contain
+        // magnet links) are never served nor listed. Reject every segment
+        // that starts with "." so URL-encoded variants cannot slip through.
+        if (rel.split('/').any { it.startsWith(".") }) {
+            sendText(404, "Not Found", "Not Found")
+            return
+        }
         // Containment: the target must be the root itself or strictly
         // beneath it. A bare startsWith(root) would also admit same-prefix
         // siblings (root "FlameTV" vs "../FlameTV-secret/file").
@@ -285,9 +292,11 @@ class EmbeddedHttpServer(
     }
 
     private fun sendListing(out: BufferedOutputStream, dir: File, method: String) {
-        val entries = dir.listFiles()?.sortedWith(
-            compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
-        ) ?: emptyList()
+        val entries = dir.listFiles()
+            ?.filter { !it.name.startsWith(".") }
+            ?.sortedWith(
+                compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
+            ) ?: emptyList()
         val sb = StringBuilder()
         sb.append("<!DOCTYPE html><html><head><title>Index</title><meta charset=\"utf-8\"></head><body><h1>Index</h1><ul>\n")
         for (entry in entries) {

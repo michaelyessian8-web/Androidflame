@@ -49,6 +49,43 @@ interface TmdbApi {
         @Path("season_number") season: Int,
         @Query("language") language: String = "en-US"
     ): TmdbSeason
+
+    // ---- Discover rows (browse TMDB titles that are NOT in the library yet) ----
+    @GET("trending/movie/week")
+    suspend fun trendingMovies(
+        @Query("api_key") apiKey: String,
+        @Query("page") page: Int = 1,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
+
+    @GET("trending/tv/week")
+    suspend fun trendingTv(
+        @Query("api_key") apiKey: String,
+        @Query("page") page: Int = 1,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
+
+    @GET("movie/popular")
+    suspend fun popularMovies(
+        @Query("api_key") apiKey: String,
+        @Query("page") page: Int = 1,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
+
+    @GET("tv/popular")
+    suspend fun popularTv(
+        @Query("api_key") apiKey: String,
+        @Query("page") page: Int = 1,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
+
+    @GET("search/multi")
+    suspend fun searchMulti(
+        @Query("api_key") apiKey: String,
+        @Query("query") query: String,
+        @Query("include_adult") includeAdult: Boolean = false,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
 }
 
 data class TmdbSearchResponse(

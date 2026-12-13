@@ -1,0 +1,10 @@
+{
+  "media_dir": "/storage/emulated/0/FlameTV",
+  "transmission_url": "http://127.0.0.1:9091/transmission/rpc",
+  "transmission_user": "",
+  "transmission_pass": "",
+  "rss_feeds": [
+    "https://example.test/feed.xml"
+  ],
+  "min_score": 60
+}
