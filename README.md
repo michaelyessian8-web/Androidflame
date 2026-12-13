@@ -94,7 +94,12 @@ FlameTV is designed to be install-and-watch, permanently:
    cloud environment; run `.devcontainer/serve.sh` and forward port 8000.
    Codespaces auto-stop when idle and their storage is wiped when deleted,
    so they cannot permanently host a library — use mode 1 for that.
-4. **Automatic app updates.** Installed apps check GitHub Releases on launch
+4. **Virtual drive (Docker).** `docker/` contains a containerized library
+   drive (read-only volume, port 8000, auto-restart). On any Linux/NAS host:
+   `cd docker && docker compose up -d`. On this Android device the identical
+   folder is served natively (see `server-tools/`); Docker itself needs a
+   Linux host. Details in `docker/README.md`.
+5. **Automatic app updates.** Installed apps check GitHub Releases on launch
    (throttled to every 6 hours; manual check in Server Setup). A newer
    tagged release (`vX.Y.Z`) is downloaded in the background and installed
    with one tap on the system installer — Android requires that final

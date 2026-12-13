@@ -1,0 +1,16 @@
+services:
+  library:
+    build: .
+    image: flametv-library:latest
+    container_name: flametv-library
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      # The virtual drive: your video library folder, mounted read-only.
+      # Default ./library next to this file; override with LIBRARY_DIR,
+      # e.g. LIBRARY_DIR=/storage/emulated/0/FlameTV docker compose up -d
+      - "${LIBRARY_DIR:-./library}:/library:ro"
+    environment:
+      # Shown in container logs only; the server itself needs no config.
+      FLAMETV_DRIVE: "virtual-drive"
