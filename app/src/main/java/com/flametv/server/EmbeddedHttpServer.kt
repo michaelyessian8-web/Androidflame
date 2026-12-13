@@ -167,10 +167,20 @@ class EmbeddedHttpServer(
             out.flush()
         }
 
+        // TV download page: no auth (the APK is the same public file as on
+        // GitHub Releases); videos below stay password-protected.
+        if ((rel == "download" || rel == "download/") && (method == "GET" || method == "HEAD")) {
+            sendDownloadPage(out, method)
+            return
+        }
+
         // Authentication first, before revealing anything about paths:
         // unauthenticated clients get 401 whether or not the file exists.
+        // Exception: FlameTV.apk itself (public installer, so a TV browser
+        // can download it without a password prompt).
         val expected = credentialsProvider?.invoke()
-        if (expected != null && !isAuthorized(authorization, expected.first, expected.second)) {
+        val isApkFile = target.isFile && target.name.equals("FlameTV.apk", ignoreCase = true)
+        if (expected != null && !isApkFile && !isAuthorized(authorization, expected.first, expected.second)) {
             sendText(
                 401, "Unauthorized", "Unauthorized",
                 mapOf("WWW-Authenticate" to "Basic realm=\"FlameTV library\"")
@@ -286,6 +296,36 @@ class EmbeddedHttpServer(
         head.append("Content-Type: text/html; charset=utf-8\r\n")
         head.append("Content-Length: ").append(bytes.size).append("\r\n")
         head.append("Accept-Ranges: bytes\r\n")
+        head.append("Connection: close\r\n\r\n")
+        out.write(head.toString().toByteArray(Charsets.UTF_8))
+        if (method != "HEAD") out.write(bytes)
+        out.flush()
+    }
+
+    private fun sendDownloadPage(out: BufferedOutputStream, method: String) {
+        val html = """
+            <!DOCTYPE html><html><head><title>FlameTV for your TV</title>
+            <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>body{background:#111;color:#fff;font-family:sans-serif;text-align:center;padding:32px 16px}
+            h1{font-size:28px}a.btn{display:inline-block;background:#E50914;color:#fff;font-size:22px;
+            padding:16px 28px;border-radius:10px;text-decoration:none;margin:18px 0}
+            p{font-size:17px;line-height:1.5;color:#ccc}</style></head><body>
+            <h1>FlameTV</h1>
+            <p>Install the FlameTV app on this TV:</p>
+            <p><a class="btn" href="FlameTV.apk">Download FlameTV.apk</a></p>
+            <p>1. Tap Download above and wait for the file.<br>
+            2. Open the downloaded file (Downloads folder) and tap <b>Install</b>.<br>
+            3. If asked, allow installs from this browser in Settings.<br>
+            4. Open FlameTV - it finds this library automatically. No setup, no typing.</p>
+            <p>After this one install, future versions download automatically
+            from GitHub Releases inside the app.</p>
+            </body></html>
+        """.trimIndent()
+        val bytes = html.toByteArray(Charsets.UTF_8)
+        val head = StringBuilder()
+        head.append("HTTP/1.1 200 OK\r\n")
+        head.append("Content-Type: text/html; charset=utf-8\r\n")
+        head.append("Content-Length: ").append(bytes.size).append("\r\n")
         head.append("Connection: close\r\n\r\n")
         out.write(head.toString().toByteArray(Charsets.UTF_8))
         if (method != "HEAD") out.write(bytes)

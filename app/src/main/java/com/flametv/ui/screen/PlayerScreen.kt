@@ -1,12 +1,21 @@
 package com.flametv.ui.screen
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.media.AudioManager
 import android.net.Uri
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -16,6 +25,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +60,7 @@ import com.flametv.ui.nextEpisodeAfter
 import okhttp3.Credentials
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import kotlin.math.roundToInt
 import java.util.concurrent.TimeUnit
 
 /**
@@ -57,7 +68,9 @@ import java.util.concurrent.TimeUnit
  * HTTP Range requests give instant seeking; video bytes are never cached on the Onn box.
  *
  * D-pad: Left/Right = seek -/+10s, Up = cycle audio track, Down = cycle subtitles/off,
- *        Center (via on-screen controller) = play/pause.
+ *        Center (via on-screen controller) = play/pause, VolumeUp/Down = volume.
+ * Touch: swipe up/down on the left half = brightness, on the right half = volume.
+ * The screen is kept awake (FLAG_KEEP_SCREEN_ON) while this screen is open.
  */
 @Composable
 fun PlayerScreen(
@@ -85,6 +98,79 @@ fun PlayerScreen(
     val nextFocus = remember { FocusRequester() }
     var audioChoice by remember(item.id) { mutableIntStateOf(-1) }
     var textChoice by remember(item.id) { mutableIntStateOf(-1) }
+
+    // Keep the screen awake while the player is open; restore the
+    // system brightness override when leaving.
+    val activity = remember(context) {
+        generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>().firstOrNull()
+    }
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    var gestureLabel by remember { mutableStateOf("") }
+    var gestureFraction by remember { mutableFloatStateOf(-1f) }
+    var dragIsVolume by remember { mutableStateOf(true) }
+    var dragStartVolume by remember { mutableIntStateOf(0) }
+    var dragStartBrightness by remember { mutableFloatStateOf(0.5f) }
+    var dragAccum by remember { mutableFloatStateOf(0f) }
+
+    DisposableEffect(activity) {
+        val window = activity?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val lp = window?.attributes
+            if (lp != null && lp.screenBrightness >= 0f) {
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = lp
+            }
+        }
+    }
+
+    fun showLevel(label: String, fraction: Float) {
+        gestureLabel = label
+        gestureFraction = fraction.coerceIn(0f, 1f)
+    }
+
+    fun applyVolumeFraction(fraction: Float) {
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val f = fraction.coerceIn(0f, 1f)
+        audioManager.setStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            (f * max).roundToInt().coerceIn(0, max), 0
+        )
+        showLevel("Volume", f)
+    }
+
+    fun adjustVolume(steps: Int) {
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val next = (cur + steps).coerceIn(0, max)
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
+        showLevel("Volume", next.toFloat() / max)
+    }
+
+    fun currentBrightness(): Float {
+        val cur = activity?.window?.attributes?.screenBrightness ?: -1f
+        if (cur >= 0f) return cur.coerceIn(0.02f, 1f)
+        return try {
+            Settings.System.getInt(
+                context.contentResolver, Settings.System.SCREEN_BRIGHTNESS
+            ) / 255f
+        } catch (e: Exception) {
+            0.5f
+        }
+    }
+
+    fun applyBrightness(fraction: Float) {
+        val b = fraction.coerceIn(0.02f, 1f)
+        val window = activity?.window ?: return
+        val lp = window.attributes
+        lp.screenBrightness = b
+        window.attributes = lp
+        showLevel("Brightness", b)
+    }
 
     val player = remember(item.id, item.url, settings.username) {
         val httpClient = OkHttpClient.Builder()
@@ -220,6 +306,12 @@ fun PlayerScreen(
                     Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
                         if (player.isPlaying) player.pause() else player.play(); true
                     }
+                    Key.VolumeUp -> {
+                        adjustVolume(1); true
+                    }
+                    Key.VolumeDown -> {
+                        adjustVolume(-1); true
+                    }
                     else -> false
                 }
             }
@@ -234,7 +326,27 @@ fun PlayerScreen(
                 }
             },
             modifier = Modifier.fillMaxSize()
-                .pointerInput(Unit) { detectTapGestures { } } // swallow stray touches; remote drives UI
+                .pointerInput(Unit) {
+                    // Left half: swipe up/down = brightness. Right half: volume.
+                    detectVerticalDragGestures(
+                        onDragStart = { offset ->
+                            dragIsVolume = offset.x > size.width / 2f
+                            dragAccum = 0f
+                            dragStartVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            dragStartBrightness = currentBrightness()
+                        },
+                        onVerticalDrag = { _, dragAmount ->
+                            dragAccum += -dragAmount / size.height.coerceAtLeast(1)
+                            if (dragIsVolume) {
+                                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                    .coerceAtLeast(1)
+                                applyVolumeFraction(dragStartVolume.toFloat() / max + dragAccum)
+                            } else {
+                                applyBrightness(dragStartBrightness + dragAccum)
+                            }
+                        }
+                    )
+                }
         )
 
         if (hint.isNotBlank()) {
@@ -246,6 +358,32 @@ fun PlayerScreen(
             )
             LaunchedEffect(hint) {
                 kotlinx.coroutines.delay(1_800); hint = ""
+            }
+        }
+
+        if (gestureFraction >= 0f) {
+            Column(
+                Modifier.align(Alignment.TopCenter).padding(top = 84.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    "$gestureLabel ${(gestureFraction * 100).roundToInt()}%",
+                    color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold
+                )
+                Box(
+                    Modifier.padding(top = 8.dp).width(160.dp).height(6.dp)
+                        .background(Color.White.copy(alpha = 0.3f), RoundedCornerShape(3.dp))
+                ) {
+                    Box(
+                        Modifier.fillMaxSize().fillMaxWidth(gestureFraction)
+                            .background(Color.White, RoundedCornerShape(3.dp))
+                    )
+                }
+            }
+            LaunchedEffect(gestureLabel, gestureFraction) {
+                kotlinx.coroutines.delay(1_500); gestureFraction = -1f
             }
         }
 

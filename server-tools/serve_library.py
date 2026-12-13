@@ -53,7 +53,15 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         expected = f"{self.credentials[0]}:{self.credentials[1]}"
         return hmac.compare_digest(decoded, expected)
 
+    def _is_apk_path(self):
+        # The FlameTV installer is a public file (also on GitHub Releases):
+        # TVs can download it without a password prompt. Videos stay gated.
+        p = self.path.split("?", 1)[0].rstrip("/")
+        return p.rsplit("/", 1)[-1].lower() == "flametv.apk"
+
     def _require_auth(self):
+        if self._is_apk_path():
+            return True
         if self._authorized():
             return True
         self.send_response(401)
@@ -140,11 +148,41 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self._range_remaining = remaining or 0
 
     # -- verbs: GET/HEAD only ---------------------------------------------------
+    def _download_page(self, with_body=True):
+        html = (
+            "<!DOCTYPE html><html><head><title>FlameTV for your TV</title>"
+            '<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+            "<style>body{background:#111;color:#fff;font-family:sans-serif;text-align:center;padding:32px 16px}"
+            "h1{font-size:28px}a.btn{display:inline-block;background:#E50914;color:#fff;font-size:22px;"
+            "padding:16px 28px;border-radius:10px;text-decoration:none;margin:18px 0}"
+            "p{font-size:17px;line-height:1.5;color:#ccc}</style></head><body>"
+            "<h1>FlameTV</h1><p>Install the FlameTV app on this TV:</p>"
+            '<p><a class="btn" href="/FlameTV.apk">Download FlameTV.apk</a></p>'
+            "<p>1. Tap Download above and wait for the file.<br>"
+            "2. Open the downloaded file (Downloads folder) and tap <b>Install</b>.<br>"
+            "3. If asked, allow installs from this browser in Settings.<br>"
+            "4. Open FlameTV - it finds this library automatically. No setup, no typing.</p>"
+            "<p>After this one install, future versions download automatically "
+            "from GitHub Releases inside the app.</p></body></html>"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(html)))
+        self.end_headers()
+        if with_body:
+            self.wfile.write(html)
+
     def do_GET(self):
+        if self.path.split("?", 1)[0].rstrip("/") == "/download":
+            self._download_page(True)
+            return
         if self._require_auth():
             super().do_GET()
 
     def do_HEAD(self):
+        if self.path.split("?", 1)[0].rstrip("/") == "/download":
+            self._download_page(False)
+            return
         if self._require_auth():
             super().do_HEAD()
 
