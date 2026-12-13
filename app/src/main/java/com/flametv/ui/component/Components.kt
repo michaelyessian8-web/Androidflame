@@ -2,8 +2,6 @@ package com.flametv.ui.component
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +34,7 @@ import coil.compose.AsyncImage
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.isCompactWidth
 import com.flametv.ui.pagePadding
+import com.flametv.ui.tvClickable
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.FocusYellow
 import com.flametv.ui.theme.SurfaceDark
@@ -63,8 +62,7 @@ fun TvFocusCard(
                 shape = RoundedCornerShape(8.dp)
             )
             .background(SurfaceDark)
-            .focusable()
-            .clickable { onClick() },
+            .tvClickable { onClick() },
         contentAlignment = Alignment.Center
     ) { content(focused) }
 }

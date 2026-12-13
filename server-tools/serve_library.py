@@ -36,6 +36,39 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
     server_version = "FlameTV/1.0"
     sys_version = ""
 
+    # Correct MIME types for every container FlameTV plays, so Media3/ExoPlayer
+    # (and browsers) receive the right type even for extensions Python's
+    # mimetypes database does not know (mkv/divx/rmvb/...).
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".mkv": "video/x-matroska",
+        ".m4v": "video/mp4",
+        ".avi": "video/x-msvideo",
+        ".divx": "video/x-msvideo",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+        ".ts": "video/mp2t",
+        ".mts": "video/mp2t",
+        ".m2ts": "video/mp2t",
+        ".vob": "video/mp2t",
+        ".mpg": "video/mpeg",
+        ".mpeg": "video/mpeg",
+        ".m2v": "video/mpeg",
+        ".wmv": "video/x-ms-wmv",
+        ".asf": "video/x-ms-asf",
+        ".flv": "video/x-flv",
+        ".f4v": "video/x-flv",
+        ".3gp": "video/3gpp",
+        ".3g2": "video/3gpp2",
+        ".ogv": "video/ogg",
+        ".rmvb": "application/vnd.rn-realmedia-vbr",
+        ".srt": "text/plain; charset=utf-8",
+        ".vtt": "text/vtt",
+        ".ass": "text/plain; charset=utf-8",
+        ".ssa": "text/plain; charset=utf-8",
+        ".sub": "text/plain; charset=utf-8",
+    }
+
     # Set from env/file in main(); (user, password) or None = open server.
     credentials = None
 

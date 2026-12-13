@@ -15,9 +15,56 @@ data class ParsedFileName(
 
 object TorrentFilenameParser {
 
-    private val videoExtensions = listOf(".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts")
-    fun isVideoFile(name: String): Boolean =
-        videoExtensions.any { name.lowercase().endsWith(it) }
+    /**
+     * Every common video container FlameTV indexes (MP4, MKV, MOV, WebM,
+     * AVI, TS/M2TS/MTS broadcast captures, MPEG program streams, WMV/ASF,
+     * FLV/F4V, 3GP phone video, OGV, VOB DVD rips, RMVB, DivX). Playback is
+     * Media3/ExoPlayer, which demuxes these containers; the MIME hint from
+     * [mimeTypeForFile] is passed to the player and served by both built-in
+     * servers so format detection never depends on sniffing alone.
+     */
+    val VIDEO_EXTENSIONS: Set<String> = setOf(
+        ".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".divx",
+        ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".m2v", ".vob",
+        ".wmv", ".asf", ".flv", ".f4v", ".3gp", ".3g2", ".ogv", ".rmvb"
+    )
+
+    private val videoMimeTypes = mapOf(
+        ".mkv" to "video/x-matroska",
+        ".mp4" to "video/mp4",
+        ".m4v" to "video/mp4",
+        ".mov" to "video/quicktime",
+        ".webm" to "video/webm",
+        ".avi" to "video/x-msvideo",
+        ".divx" to "video/x-msvideo",
+        ".ts" to "video/mp2t",
+        ".mts" to "video/mp2t",
+        ".m2ts" to "video/mp2t",
+        ".vob" to "video/mp2t",
+        ".mpg" to "video/mpeg",
+        ".mpeg" to "video/mpeg",
+        ".m2v" to "video/mpeg",
+        ".wmv" to "video/x-ms-wmv",
+        ".asf" to "video/x-ms-asf",
+        ".flv" to "video/x-flv",
+        ".f4v" to "video/x-flv",
+        ".3gp" to "video/3gpp",
+        ".3g2" to "video/3gpp2",
+        ".ogv" to "video/ogg",
+        ".rmvb" to "application/vnd.rn-realmedia-vbr"
+    )
+
+    fun isVideoFile(name: String): Boolean {
+        val lower = name.lowercase()
+        return VIDEO_EXTENSIONS.any { lower.endsWith(it) }
+    }
+
+    /** MIME type for a video file name or URL (query string ignored), or null. */
+    fun mimeTypeForFile(name: String): String? {
+        val clean = name.substringBefore('?').lowercase()
+        val ext = VIDEO_EXTENSIONS.firstOrNull { clean.endsWith(it) } ?: return null
+        return videoMimeTypes[ext]
+    }
 
     fun isSubtitleFile(name: String): Boolean =
         listOf(".srt", ".vtt", ".ass", ".ssa").any { name.lowercase().endsWith(it) }

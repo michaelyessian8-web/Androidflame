@@ -59,6 +59,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val _updateStatus = MutableStateFlow("")
     val updateStatus: StateFlow<String> = _updateStatus
 
+    /** True when the downloaded APK cannot install over this build because it
+     *  was signed with a different key (the one-time v1.2.x → v1.3.0 move). */
+    private val _updateNeedsReinstall = MutableStateFlow(false)
+    val updateNeedsReinstall: StateFlow<Boolean> = _updateNeedsReinstall
+
     @Volatile
     private var lastUpdateCheckAt = 0L
 
@@ -72,10 +77,35 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             // password (or clearing it) takes effect immediately,
             // including what its mDNS advertisement exposes.
             val app = getApplication<Application>()
-            MediaServerService.stop(app)
-            MediaServerService.start(app)
+            if (preferences.hostServerEnabled.first()) {
+                MediaServerService.stop(app)
+                MediaServerService.start(app)
+            }
         }
     }
+
+    /** Persists the optional TMDB key as soon as it is edited, so a choice
+     *  made in Server Setup survives leaving the screen, app restarts and
+     *  in-app updates. Never restarts the built-in server. */
+    fun saveTmdbKey(key: String) {
+        viewModelScope.launch {
+            val current = preferences.settings.first()
+            if (current.tmdbApiKey != key.trim()) {
+                preferences.save(current.copy(tmdbApiKey = key.trim()), mirrorForHosting = false)
+            }
+        }
+    }
+
+    /** Start/Stop the built-in server and remember the choice permanently. */
+    fun setHostServerEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setHostServerEnabled(enabled)
+            val app = getApplication<Application>()
+            if (enabled) MediaServerService.start(app) else MediaServerService.stop(app)
+        }
+    }
+
+    suspend fun hostServerEnabled(): Boolean = preferences.hostServerEnabled.first()
 
     /** One sync attempt. Returns the indexed count; throws on failure. */
     private suspend fun performSync(settings: ServerSettings, mirrorForHosting: Boolean): Int {
@@ -110,8 +140,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
      * refresh). Self-healing:
      *  - Saved settings sync first. If that fails - or returns no videos
      *    while the library previously had some (stale IP after a DHCP
-     *    change, rotated server token after a phone-app reinstall) - it
-     *    falls back to mDNS discovery instead of failing forever.
+     *    change, rotated token after a phone-app reinstall) - it falls
+     *    back to mDNS discovery instead of failing forever.
+     *  - When discovery finds nothing, known LAN fallbacks are probed
+     *    directly: the phone's Termux server on port 8000 (both its saved
+     *    address and the Wi-Fi Direct/SiFi address 192.168.49.1). A TV on
+     *    a SiFi-only link has no mDNS, so this is what keeps it syncing.
      *  - With no saved URL/credentials yet, discovery runs first; with
      *    nothing discovered it falls back to this device's own built-in
      *    server at 127.0.0.1 using its current credentials.
@@ -139,28 +173,50 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     _syncStatus.value = "Saved server not responding - rediscovering…"
                 }
                 val now = System.currentTimeMillis()
-                val found = if (now - lastDiscoveryAt >= 5 * 60_000L) {
+                if (now - lastDiscoveryAt >= 5 * 60_000L) {
                     lastDiscoveryAt = now
-                    ServiceDiscovery.discover(getApplication())
-                } else null
-                if (found != null) {
-                    // Token from mDNS TXT when the host uses one; when
-                    // it doesn't (explicit host password) keep whatever
-                    // credentials the user saved - they may need to add
-                    // the host password in Server Setup > Advanced.
-                    val withServer = if (found.password.isNotBlank()) {
-                        saved.copy(
-                            serverUrl = found.url,
-                            username = found.username,
-                            password = found.password
-                        )
-                    } else {
-                        saved.copy(serverUrl = found.url)
+                    val found = ServiceDiscovery.discover(getApplication())
+                    if (found != null) {
+                        // Token from mDNS TXT when the host uses one; when
+                        // it doesn't (explicit host password) keep whatever
+                        // credentials the user saved - they may need to add
+                        // the host password in Server Setup > Advanced.
+                        val withServer = if (found.password.isNotBlank()) {
+                            saved.copy(
+                                serverUrl = found.url,
+                                username = found.username,
+                                password = found.password
+                            )
+                        } else {
+                            saved.copy(serverUrl = found.url)
+                        }
+                        _syncStatus.value = "Auto-discovered FlameTV server at ${found.url}"
+                        val ok = runCatching { performSync(withServer, mirrorForHosting = false) }
+                            .onFailure { _syncStatus.value = "Sync failed: ${it.message}" }
+                            .isSuccess
+                        if (ok) return@launch
                     }
-                    _syncStatus.value = "Auto-discovered FlameTV server at ${found.url}"
-                    runCatching { performSync(withServer, mirrorForHosting = false) }
-                        .onFailure { _syncStatus.value = "Sync failed: ${it.message}" }
-                    return@launch
+                }
+                // Direct fallbacks (no mDNS needed): the Termux server on the
+                // phone at :8000 - reachable at the saved host and over the
+                // SiFi / Wi-Fi Direct link as 192.168.49.1.
+                val savedHost = runCatching { java.net.URI(saved.serverUrl).host }.getOrNull()
+                val probes = buildList {
+                    add("http://192.168.49.1:8000")
+                    if (!savedHost.isNullOrBlank() &&
+                        savedHost != "127.0.0.1" && savedHost != "localhost"
+                    ) {
+                        add("http://$savedHost:8000")
+                    }
+                }.distinct().filter { it.trimEnd('/') != saved.serverUrl.trimEnd('/') }
+                for (probe in probes) {
+                    val result = runCatching {
+                        performSync(saved.copy(serverUrl = probe), mirrorForHosting = false)
+                    }
+                    if (result.isSuccess && result.getOrDefault(0) > 0) {
+                        _syncStatus.value = "Connected via $probe"
+                        return@launch
+                    }
                 }
                 val ownUrl = "http://127.0.0.1:${MediaServerService.PORT}"
                 if (saved.serverUrl.isBlank() || saved.serverUrl == ownUrl) {
@@ -179,7 +235,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 }
                 if (savedFailure != null) {
                     _syncStatus.value = "Sync failed: $savedFailure " +
-                        "(nothing discovered - is the phone server running?)"
+                        "(no library server answered - is the phone server running?)"
                     return@launch
                 }
                 // URL saved, no credentials yet, nothing discovered
@@ -229,11 +285,27 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch(Dispatchers.IO) {
             _updateProgress.value = 0f
+            _updateNeedsReinstall.value = false
             try {
                 val apk = UpdateChecker.downloadApk(app, release) { p ->
                     _updateProgress.value = p
                 }
                 _updateProgress.value = null
+                if (!UpdateChecker.hasMatchingSigner(app, apk)) {
+                    // Older FlameTV builds were signed with one-off CI keys,
+                    // so Android cannot install over them. This is a one-time
+                    // step: after the new key is installed, every later
+                    // update installs in place automatically. Keep the dialog
+                    // open so the explanation is actually read.
+                    _updateNeedsReinstall.value = true
+                    _updateStatus.value =
+                        "One-time step: this update switches FlameTV to its permanent " +
+                            "signing key. Uninstall the old FlameTV, then install the new " +
+                            "APK from ${app.getString(com.flametv.R.string.app_name)}'s " +
+                            "download page (http://<phone-ip>:8000/download) or GitHub " +
+                            "Releases. All updates after that install in place."
+                    return@launch
+                }
                 _updateStatus.value = "Downloaded ${release.tagName} - confirm Install to finish updating."
                 UpdateChecker.install(app, apk)
             } catch (e: Exception) {

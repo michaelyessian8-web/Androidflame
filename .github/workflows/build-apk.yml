@@ -61,14 +61,27 @@ jobs:
         if: hashFiles('gradle/wrapper/gradle-wrapper.jar') == ''
         run: gradle wrapper --gradle-version 8.9 --distribution-type bin
 
+      # Stable signing key (stored as a repo secret, never committed) so new
+      # versions install over old ones. Without the secret the build falls
+      # back to debug signing instead of failing.
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.FLAMETV_KEYSTORE_BASE64 }}
+        if: env.KEYSTORE_B64 != ''
+        run: echo "$KEYSTORE_B64" | base64 -d > flametv-release.p12
+
       - name: Build APK
+        env:
+          FLAMETV_KEYSTORE_PASSWORD: ${{ secrets.FLAMETV_KEYSTORE_PASSWORD }}
+          FLAMETV_KEY_ALIAS: ${{ secrets.FLAMETV_KEY_ALIAS }}
+          FLAMETV_KEY_PASSWORD: ${{ secrets.FLAMETV_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Stage APK
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk FlameTV.apk
+          cp app/build/outputs/apk/release/app-release.apk FlameTV.apk
           ls -lh FlameTV.apk
 
       - name: Upload APK artifact

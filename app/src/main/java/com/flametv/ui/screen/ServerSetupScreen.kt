@@ -45,6 +45,7 @@ import com.flametv.server.MediaServerService
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.isCompactWidth
 import com.flametv.ui.pagePadding
+import com.flametv.ui.tvActivate
 import com.flametv.ui.theme.BackgroundBlack
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.TextSecondary
@@ -194,22 +195,24 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Button(
                 onClick = {
-                    MediaServerService.start(context)
+                    viewModel.setHostServerEnabled(true)
                     serverRunning = true
                 },
                 enabled = !serverRunning,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
                 modifier = Modifier.height(50.dp)
+                    .tvActivate { viewModel.setHostServerEnabled(true); serverRunning = true }
             ) { Text("Start built-in server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
 
             Button(
                 onClick = {
-                    MediaServerService.stop(context)
+                    viewModel.setHostServerEnabled(false)
                     serverRunning = false
                 },
                 enabled = serverRunning,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
                 modifier = Modifier.height(50.dp)
+                    .tvActivate { viewModel.setHostServerEnabled(false); serverRunning = false }
             ) { Text("Stop built-in server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         }
 
@@ -248,6 +251,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             enabled = !syncing,
             colors = ButtonDefaults.buttonColors(containerColor = FlameRed, contentColor = Color.White),
             modifier = Modifier.height(50.dp)
+                .tvActivate { if (!syncing) viewModel.syncVirtualFolder(effective()) }
         ) {
             Text(if (syncing) "Syncing…" else "Sync library now", fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
@@ -257,6 +261,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             onClick = { viewModel.checkForUpdates(force = true) },
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
             modifier = Modifier.height(50.dp)
+                .tvActivate { viewModel.checkForUpdates(force = true) }
         ) { Text("Check for app updates", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
 
         Text(
@@ -271,7 +276,12 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
         ServerField(
             label = "TMDB API Key (optional, free at themoviedb.org/settings/api)",
             value = tmdbKey,
-            onChange = { tmdbKey = it },
+            onChange = {
+                tmdbKey = it
+                // Save immediately: the choice persists across screens,
+                // app restarts and in-app updates.
+                viewModel.saveTmdbKey(it)
+            },
             placeholder = "Paste key for posters and episode art"
         )
 
@@ -306,6 +316,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
                 onClick = { viewModel.saveSettings(effective()) },
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
                 modifier = Modifier.height(50.dp)
+                    .tvActivate { viewModel.saveSettings(effective()) }
             ) { Text("Save custom server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         }
 

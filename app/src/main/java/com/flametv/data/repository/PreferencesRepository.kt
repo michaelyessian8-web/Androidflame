@@ -1,6 +1,7 @@
 package com.flametv.data.repository
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -26,6 +27,7 @@ class PreferencesRepository(context: Context) {
         private val USERNAME = stringPreferencesKey("username")
         private val PASSWORD = stringPreferencesKey("password")
         private val TMDB_KEY = stringPreferencesKey("tmdb_api_key")
+        private val HOST_SERVER = booleanPreferencesKey("host_server_enabled")
     }
 
     val settings: Flow<ServerSettings> = store.data.map { p ->
@@ -35,6 +37,14 @@ class PreferencesRepository(context: Context) {
             password = p[PASSWORD] ?: "",
             tmdbApiKey = p[TMDB_KEY] ?: ""
         )
+    }
+
+    /** Whether this device should host its built-in server. Persists the
+     *  user's Start/Stop choice across app closes and updates. */
+    val hostServerEnabled: Flow<Boolean> = store.data.map { p -> p[HOST_SERVER] ?: true }
+
+    suspend fun setHostServerEnabled(enabled: Boolean) {
+        store.edit { p -> p[HOST_SERVER] = enabled }
     }
 
     /**

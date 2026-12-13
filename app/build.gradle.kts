@@ -13,8 +13,8 @@ android {
         applicationId = "com.flametv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.2.3"
+        versionCode = 8
+        versionName = "1.3.0"
         multiDexEnabled = true
     }
 
@@ -27,6 +27,41 @@ android {
     buildFeatures { compose = true }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    }
+
+    // Stable release signing so future APKs can install OVER the previous one
+    // (Android refuses in-place updates signed by a different key). The
+    // keystore is never committed: CI decodes it from the
+    // FLAMETV_KEYSTORE_BASE64 secret into flametv-release.p12 at the repo
+    // root. When it is absent (forks, pull requests, a plain local debug
+    // build) the build still succeeds with the default debug key.
+    val signingKeystorePath = System.getenv("FLAMETV_KEYSTORE_PATH") ?: "flametv-release.p12"
+    // rootProject.file(...) is required: plain file(...) resolves against the
+    // app/ module directory, not the repository root the workflow writes to.
+    val signingKeystore = rootProject.file(signingKeystorePath)
+    val hasSigningKey = signingKeystore.exists()
+
+    signingConfigs {
+        if (hasSigningKey) {
+            create("flametv") {
+                storeFile = signingKeystore
+                storeType = "PKCS12"
+                storePassword = System.getenv("FLAMETV_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("FLAMETV_KEY_ALIAS") ?: "flametv"
+                keyPassword = System.getenv("FLAMETV_KEY_PASSWORD")
+                    ?: System.getenv("FLAMETV_KEYSTORE_PASSWORD") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (hasSigningKey) signingConfig = signingConfigs.getByName("flametv")
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            if (hasSigningKey) signingConfig = signingConfigs.getByName("flametv")
+        }
     }
 }
 

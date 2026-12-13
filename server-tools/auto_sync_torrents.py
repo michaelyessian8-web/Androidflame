@@ -42,7 +42,11 @@ DOWNLOAD = "/storage/emulated/0/Download"
 PIDFILE = os.path.join(HOME, "auto_sync_torrents.pid")
 POLL_SECONDS = 30
 
-VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".m2ts", ".ts"}
+VIDEO_EXTS = {
+    ".mkv", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".divx",
+    ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".m2v", ".vob",
+    ".wmv", ".asf", ".flv", ".f4v", ".3gp", ".3g2", ".ogv", ".rmvb",
+}
 SIDECAR_EXTS = {".srt", ".vtt", ".ass", ".ssa", ".sub"}
 PERSONAL_SEGMENTS = {"dcim", "pictures", "camera", "whatsapp"}
 PERSONAL_NAME = re.compile(r"^(img|vid|mvimg|mov|screen|vido|pxl|dsc)[_\-\d]", re.I)

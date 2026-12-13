@@ -1,7 +1,13 @@
 package com.flametv.ui
 
 import android.content.res.Configuration
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 
@@ -28,3 +34,40 @@ fun isCompactWidth(): Boolean = !isTvOrLargeScreen()
 /** Standard horizontal page padding: 48dp on TV/large, 16dp on phones. */
 @Composable
 fun pagePadding() = if (isTvOrLargeScreen()) 48.dp else 16.dp
+
+/**
+ * Modifier.clickable that also reacts to the TV remote's Center button.
+ *
+ * Plain `clickable` relies on key handling that some Android TV remotes never
+ * deliver for DirectionCenter (focus moves but nothing activates). Handling
+ * Center/Enter explicitly - exactly like the player does - makes every card,
+ * row, chip and button work with the D-pad. Works for touch too (clickable).
+ */
+fun Modifier.tvClickable(onClick: () -> Unit): Modifier =
+    this.focusable()
+        .clickable { onClick() }
+        .onKeyEvent { event ->
+            when (event.key) {
+                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                    onClick()
+                    true
+                }
+                else -> false
+            }
+        }
+
+/**
+ * For Material3 [Button]s (which already handle touch): activates on the
+ * remote's Center key exactly once. Return true consumes the key so the
+ * button's own handler cannot fire a second time.
+ */
+fun Modifier.tvActivate(onClick: () -> Unit): Modifier =
+    this.onKeyEvent { event ->
+        when (event.key) {
+            Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                onClick()
+                true
+            }
+            else -> false
+        }
+    }

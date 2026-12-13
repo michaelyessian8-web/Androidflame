@@ -16,9 +16,12 @@ and watch progress.
   Title *Severance*, S2 E1; scene tags stripped; movies vs. episodes classified.
 - TMDB: free API key (stored in DataStore) fetches posters, backdrops, synopses,
   ratings, and per-episode titles/stills via `/tv/{id}/season/{season}`.
-- Player: `.mkv/.mp4/.avi/.mov/.webm`, HEVC H.265, AC3/EAC3, external `.srt/.vtt/.ass`.
+- Player: every common container — `.mkv/.mp4/.m4v/.mov/.webm/.avi/.divx/.ts/.mts/.m2ts/.mpg/.mpeg/.m2v/.vob/.wmv/.asf/.flv/.f4v/.3gp/.3g2/.ogv/.rmvb`,
+  HEVC H.265, AC3/EAC3, external `.srt/.vtt/.ass/.ssa/.sub`.
   D-pad **Left/Right** seek ±10s, **Up** cycles audio tracks, **Down** cycles
   subtitles/off, progress auto-saves every 10s, **Next Episode** prompt at the end.
+  The explicit MIME type is passed to Media3 per file, and both LAN servers
+  send the matching `Content-Type`.
 
 ## 1. Start the free virtual media server (Termux / Linux)
 
@@ -45,7 +48,7 @@ then in FlameTV open **Server Setup**, enter `http://192.168.1.20:8000`
 Builds never run locally. Every push to `main` triggers
 `.github/workflows/build-apk.yml` on a GitHub `ubuntu-latest` runner
 (JDK 17, Android SDK platform 35, Gradle 8.9). It runs
-`./gradlew assembleDebug` and uploads **`FlameTV.apk`** as the
+`./gradlew assembleRelease` and uploads **`FlameTV.apk`** as the
 `FlameTV-apk` workflow artifact (repo → Actions tab → latest run →
 Artifacts).
 
@@ -57,6 +60,15 @@ git tag v1.0.0 && git push origin v1.0.0
 ```
 
 Download the APK from the Release (or artifact), then sideload it below.
+
+> **One-time signing note (v1.3.0).** Releases before `v1.3.0` were built with
+> a different, throwaway CI key each run, so Android refused to update over
+> them. From `v1.3.0` on, builds are signed with one permanent key stored only
+> as GitHub secrets (`FLAMETV_KEYSTORE_BASE64`, `FLAMETV_KEYSTORE_PASSWORD`,
+> `FLAMETV_KEY_ALIAS`, `FLAMETV_KEY_PASSWORD`). Uninstall the old FlameTV **once**
+> and install `v1.3.0`; after that every new version installs in place
+> automatically. The app detects a mismatched installer and says so instead of
+> failing silently.
 
 ## 3. Sideload onto the Onn 4K / 4K Pro via ADB
 

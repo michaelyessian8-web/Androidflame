@@ -35,6 +35,7 @@ import com.flametv.ui.component.SectionTitle
 import com.flametv.ui.groupedShows
 import com.flametv.ui.isCompactWidth
 import com.flametv.ui.pagePadding
+import com.flametv.ui.tvActivate
 import com.flametv.ui.theme.BackgroundBlack
 
 @Composable
@@ -194,7 +195,7 @@ private fun HeroBanner(item: MediaItemEntity, onPlay: () -> Unit, onDetails: () 
                     onClick = onPlay,
                     shape = RoundedCornerShape(6),
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier.height(48.dp).tvActivate(onPlay)
                 ) { Text("▶  Play", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
                 Button(
                     onClick = onDetails,
@@ -202,7 +203,7 @@ private fun HeroBanner(item: MediaItemEntity, onPlay: () -> Unit, onDetails: () 
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF6D6D6E).copy(alpha = 0.7f), contentColor = Color.White
                     ),
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier.height(48.dp).tvActivate(onDetails)
                 ) { Text("More Info", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
             }
         }

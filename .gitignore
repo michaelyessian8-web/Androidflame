@@ -27,3 +27,12 @@ videos/
 *.mov
 *.webm
 *.m4v
+
+# Stable signing keystore (decoded from GitHub secrets in CI; never commit)
+flametv-release.p12
+*.jks
+*.keystore
+
+# Python bytecode
+__pycache__/
+*.pyc

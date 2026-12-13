@@ -6,8 +6,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,9 +32,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -65,6 +60,7 @@ import com.flametv.ui.theme.FlameTVTheme
 import com.flametv.ui.theme.SurfaceDark
 import com.flametv.server.MediaServerService
 import com.flametv.ui.theme.TextSecondary
+import com.flametv.ui.tvClickable
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -98,6 +94,8 @@ private fun FlameTvApp() {
 
     val latestRelease by viewModel.latestRelease.collectAsState()
     val updateProgress by viewModel.updateProgress.collectAsState()
+    val updateStatus by viewModel.updateStatus.collectAsState()
+    val updateNeedsReinstall by viewModel.updateNeedsReinstall.collectAsState()
     var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
 
     // Start this device's built-in media server (best-effort on TVs, where it
@@ -105,7 +103,8 @@ private fun FlameTvApp() {
     // auto-discovery + index sync so a fresh install works immediately.
     val serverContext = LocalContext.current
     LaunchedEffect(Unit) {
-        MediaServerService.start(serverContext)
+        // Respect a Stop chosen in Server Setup (persisted across restarts).
+        if (viewModel.hostServerEnabled()) MediaServerService.start(serverContext)
         viewModel.autoSetupAndSync()
         // Library auto-refresh: newly finished downloads appear within a
         // minute without reopening the app or visiting Server Setup.
@@ -210,16 +209,27 @@ private fun FlameTvApp() {
                             LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
                             Text("Downloading update… ${(p * 100).toInt()}%")
                         }
+                        val statusText = updateStatus
+                        if (statusText.isNotBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(statusText)
+                        }
                     }
                 },
                 confirmButton = {
-                    Button(
-                        onClick = { viewModel.downloadAndInstallUpdate(release) },
-                        enabled = updateProgress == null
-                    ) { Text(if (updateProgress != null) "Updating…" else "Update now") }
+                    if (updateNeedsReinstall) {
+                        Button(onClick = { dismissedUpdateTag = release.tagName }) { Text("OK") }
+                    } else {
+                        Button(
+                            onClick = { viewModel.downloadAndInstallUpdate(release) },
+                            enabled = updateProgress == null
+                        ) { Text(if (updateProgress != null) "Updating…" else "Update now") }
+                    }
                 },
                 dismissButton = {
-                    TextButton(onClick = { dismissedUpdateTag = release.tagName }) { Text("Later") }
+                    if (!updateNeedsReinstall) {
+                        TextButton(onClick = { dismissedUpdateTag = release.tagName }) { Text("Later") }
+                    }
                 }
             )
         }
@@ -260,15 +270,7 @@ private fun BottomNavBar(currentRoute: String, onSelect: (String) -> Unit) {
                 Modifier.weight(1f)
                     .clip(RoundedCornerShape(10.dp))
                     .background(if (selected) SurfaceDark else Color.Transparent)
-                    .focusable().clickable { onSelect(dest.route) }
-                    .onKeyEvent { event ->
-                        if (event.key == Key.DirectionCenter ||
-                            event.key == Key.Enter ||
-                            event.key == Key.NumPadEnter
-                        ) {
-                            onSelect(dest.route); true
-                        } else false
-                    }
+                    .tvClickable { onSelect(dest.route) }
                     .padding(vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -292,18 +294,7 @@ private fun RailItem(glyph: String, label: String, selected: Boolean, onClick: (
             .background(if (selected) SurfaceDark else Color.Transparent)
             .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(10.dp))
             .onFocusChanged { focused = it.isFocused }
-            .focusable().clickable { onClick() }
-            // TV remotes send Center as DirectionCenter, which plain
-            // clickable does not reliably activate - handle it explicitly
-            // (focus moves fine, but without this the screen never changes).
-            .onKeyEvent { event ->
-                if (event.key == Key.DirectionCenter ||
-                    event.key == Key.Enter ||
-                    event.key == Key.NumPadEnter
-                ) {
-                    onClick(); true
-                } else false
-            }
+            .tvClickable { onClick() }
             .padding(vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {

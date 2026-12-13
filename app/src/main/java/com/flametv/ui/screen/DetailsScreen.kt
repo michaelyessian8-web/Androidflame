@@ -2,8 +2,6 @@ package com.flametv.ui.screen
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +44,8 @@ import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.episodesForShow
 import com.flametv.ui.isCompactWidth
 import com.flametv.ui.pagePadding
+import com.flametv.ui.tvActivate
+import com.flametv.ui.tvClickable
 import com.flametv.ui.theme.BackgroundBlack
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.SurfaceDark
@@ -101,7 +101,7 @@ private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
                 Button(
                     onClick = onPlay, shape = RoundedCornerShape(6),
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                    modifier = Modifier.padding(top = 18.dp).height(48.dp)
+                    modifier = Modifier.padding(top = 18.dp).height(48.dp).tvActivate(onPlay)
                 ) {
                     Text(
                         if (item.positionMs > 30_000) "▶  Resume" else "▶  Play",
@@ -167,6 +167,7 @@ private fun TvShowDetails(
                         onClick = { onPlay(lastWatched) }, shape = RoundedCornerShape(6),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                         modifier = Modifier.padding(top = 16.dp).height(48.dp)
+                            .tvActivate { onPlay(lastWatched) }
                     ) { Text("▶  Play", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
                 }
             }
@@ -207,7 +208,7 @@ private fun SeasonChip(label: String, selected: Boolean, onClick: () -> Unit) {
             .background(if (selected) FlameRed else SurfaceDark)
             .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(20.dp))
             .onFocusChanged { focused = it.isFocused }
-            .focusable().clickable { onClick() }
+            .tvClickable { onClick() }
             .padding(horizontal = 20.dp, vertical = 10.dp)
     ) {
         Text(label, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
@@ -223,7 +224,7 @@ private fun EpisodeRow(episode: MediaItemEntity, onPlay: () -> Unit) {
             .background(if (focused) SurfaceDark.copy(alpha = 0.9f) else Color.Transparent)
             .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(8.dp))
             .onFocusChanged { focused = it.isFocused }
-            .focusable().clickable { onPlay() }
+            .tvClickable { onPlay() }
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

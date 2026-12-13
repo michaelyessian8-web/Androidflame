@@ -57,6 +57,7 @@ import androidx.media3.ui.PlayerView
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.nextEpisodeAfter
+import com.flametv.ui.tvActivate
 import okhttp3.Credentials
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -207,6 +208,13 @@ fun PlayerScreen(
             .build()
             .apply {
                 val mediaBuilder = MediaItem.Builder().setUri(item.url)
+                // Explicit container MIME type: Media3 then demuxes correctly
+                // even when a server sends application/octet-stream, so MP4,
+                // MKV, MOV, WebM, AVI, TS/M2TS, MPG, WMV, FLV, 3GP, OGV,
+                // VOB and RMVB all play the same way.
+                com.flametv.data.parser.TorrentFilenameParser
+                    .mimeTypeForFile(item.fileName.ifBlank { item.url })
+                    ?.let { mediaBuilder.setMimeType(it) }
                 item.subtitleUrl?.let { sub ->
                     val mime = when {
                         sub.endsWith(".vtt", true) -> MimeTypes.TEXT_VTT
@@ -406,6 +414,10 @@ fun PlayerScreen(
                     shape = RoundedCornerShape(8),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
                     modifier = Modifier.focusRequester(nextFocus).padding(top = 14.dp)
+                        .tvActivate {
+                            viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+                            onPlayNext(nextEpisode.id)
+                        }
                 ) { Text("▶  Next Episode", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 Text("Press Back to return to details", color = Color(0xFFB3B3B3), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 10.dp))

@@ -148,7 +148,7 @@ class MediaServerService : Service() {
         fun hasVideos(root: File): Boolean {
             return try {
                 root.walkTopDown().maxDepth(3).any { f ->
-                    f.isFile && f.extension.lowercase() in setOf("mkv", "mp4", "avi", "mov", "webm", "m4v", "m2ts", "ts")
+                    f.isFile && com.flametv.data.parser.TorrentFilenameParser.isVideoFile(f.name)
                 }
             } catch (e: Exception) {
                 false

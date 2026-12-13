@@ -218,4 +218,40 @@ object UpdateChecker {
         }
         context.startActivity(intent)
     }
+
+    /**
+     * True when [apk] is signed by the same certificate as the installed app.
+     * Android refuses in-place updates across signing keys, so the caller uses
+     * this to explain the one-time uninstall instead of failing opaquely.
+     */
+    fun hasMatchingSigner(context: Context, apk: File): Boolean {
+        val pm = context.packageManager
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val archive = pm.getPackageArchiveInfo(
+                    apk.absolutePath, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                ) ?: return false
+                val theirs = archive.signingInfo?.apkContentsSigners
+                    ?.map { it.toCharsString() }?.toSet().orEmpty()
+                val ours = pm.getPackageInfo(
+                    context.packageName, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                ).signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
+                theirs.isNotEmpty() && theirs == ours
+            } else {
+                @Suppress("DEPRECATION")
+                val archive = pm.getPackageArchiveInfo(
+                    apk.absolutePath, android.content.pm.PackageManager.GET_SIGNATURES
+                ) ?: return false
+                @Suppress("DEPRECATION")
+                val theirs = archive.signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+                @Suppress("DEPRECATION")
+                val ours = pm.getPackageInfo(
+                    context.packageName, android.content.pm.PackageManager.GET_SIGNATURES
+                ).signatures?.map { it.toCharsString() }?.toSet().orEmpty()
+                theirs.isNotEmpty() && theirs == ours
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
 }
