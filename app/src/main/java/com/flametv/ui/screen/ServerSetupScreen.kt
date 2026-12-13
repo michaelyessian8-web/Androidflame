@@ -30,6 +30,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flametv.data.repository.ServerSettings
 import com.flametv.ui.LibraryViewModel
+import com.flametv.ui.isCompactWidth
+import com.flametv.ui.pagePadding
 import com.flametv.ui.theme.BackgroundBlack
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.TextSecondary
@@ -63,10 +65,13 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
 
     fun current() = ServerSettings(serverUrl, username, password, tmdbKey)
 
+    val pagePad = pagePadding()
+    val endPad = if (isCompactWidth()) pagePad else 220.dp
+
     Column(
         Modifier.fillMaxSize().background(BackgroundBlack)
             .verticalScroll(rememberScrollState())
-            .padding(start = 48.dp, end = 220.dp, top = 36.dp, bottom = 48.dp),
+            .padding(start = pagePad, end = endPad, top = 36.dp, bottom = 48.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("Virtual Folder / Server Setup", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)

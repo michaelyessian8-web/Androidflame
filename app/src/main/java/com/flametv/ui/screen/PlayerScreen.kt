@@ -1,7 +1,6 @@
 package com.flametv.ui.screen
 
 import android.net.Uri
-import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -26,7 +25,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.nativeKeyEvent
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -184,7 +184,7 @@ fun PlayerScreen(
         } else {
             val (group, idx) = options[next]
             builder.setTrackTypeDisabled(type, false)
-            builder.setOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(idx)))
+            builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(idx)))
             hint = if (type == C.TRACK_TYPE_AUDIO) "Audio track ${next + 1}/${options.size}"
             else "Subtitle track ${next + 1}/${options.size}"
         }
@@ -196,20 +196,20 @@ fun PlayerScreen(
         Modifier.fillMaxSize().background(Color.Black)
             .focusRequester(containerFocus)
             .onKeyEvent { event ->
-                when (event.nativeKeyEvent.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                when (event.key) {
+                    Key.DirectionLeft -> {
                         player.seekBack(); hint = "-10s"; true
                     }
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    Key.DirectionRight -> {
                         player.seekForward(); hint = "+10s"; true
                     }
-                    KeyEvent.KEYCODE_DPAD_UP -> {
+                    Key.DirectionUp -> {
                         audioChoice = cycleTrack(C.TRACK_TYPE_AUDIO, audioChoice); true
                     }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    Key.DirectionDown -> {
                         textChoice = cycleTrack(C.TRACK_TYPE_TEXT, textChoice); true
                     }
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
                         if (player.isPlaying) player.pause() else player.play(); true
                     }
                     else -> false

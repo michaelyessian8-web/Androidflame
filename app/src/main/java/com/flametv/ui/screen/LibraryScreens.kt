@@ -3,12 +3,15 @@ package com.flametv.ui.screen
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -25,15 +28,48 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.tv.foundation.lazy.TvLazyColumn
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.component.PosterCard
 import com.flametv.ui.groupedShows
+import com.flametv.ui.pagePadding
 import com.flametv.ui.theme.BackgroundBlack
 import com.flametv.ui.theme.TextSecondary
 
-/** Movies / TV Shows library - grouped poster grid, 5 across. */
+/**
+ * Adaptive poster grid shared by Movies / TV Shows / Search.
+ * Column count and poster width are derived from the actual window width:
+ * about 2 across on a small phone, up to 8 across on a TV - the grid reflows
+ * automatically when the phone rotates from portrait to landscape.
+ */
+@Composable
+private fun PosterGrid(
+    display: List<MediaItemEntity>,
+    topPadding: androidx.compose.ui.unit.Dp = 0.dp,
+    onOpenDetails: (MediaItemEntity) -> Unit
+) {
+    val pagePad = pagePadding()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val cols = (maxWidth.value / 180f).toInt().coerceIn(2, 8)
+        val cellWidth = (maxWidth - pagePad * 2 - 20.dp * (cols - 1)) / cols
+        val rows = display.chunked(cols)
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = pagePad, end = pagePad, top = topPadding, bottom = 40.dp),
+            verticalArrangement = Arrangement.spacedBy(28.dp)
+        ) {
+            items(rows, key = { row -> "row-${row.firstOrNull()?.id}-${row.size}" }) { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                    row.forEach { item ->
+                        PosterCard(item = item, width = cellWidth, onClick = { onOpenDetails(item) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Movies / TV Shows library - adaptive poster grid. */
 @Composable
 fun LibraryScreen(
     title: String,
@@ -42,11 +78,11 @@ fun LibraryScreen(
     onOpenDetails: (MediaItemEntity) -> Unit
 ) {
     val display = if (isShows) groupedShows(items.filter { it.isTv }) else items.filter { !it.isTv }
-    val rows = display.chunked(6)
+    val pagePad = pagePadding()
     Column(Modifier.fillMaxSize().background(BackgroundBlack)) {
         Text(
             title, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 48.dp, top = 32.dp, bottom = 16.dp)
+            modifier = Modifier.padding(start = pagePad, top = 32.dp, bottom = 16.dp)
         )
         if (display.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -56,19 +92,7 @@ fun LibraryScreen(
                 )
             }
         } else {
-            TvLazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 48.dp, bottom = 40.dp),
-                verticalArrangement = Arrangement.spacedBy(28.dp)
-            ) {
-                items(rows, key = { row -> "row-${row.firstOrNull()?.showKey}-${row.size}-${row.hashCode()}" }) { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        row.forEach { item ->
-                            PosterCard(item = item, onClick = { onOpenDetails(item) })
-                        }
-                    }
-                }
-            }
+            PosterGrid(display = display, onOpenDetails = onOpenDetails)
         }
     }
 }
@@ -91,12 +115,12 @@ fun SearchScreen(
     }
     val display = groupedShows(results.filter { it.isTv }) +
         results.filter { !it.isTv }.sortedBy { it.title.lowercase() }
-    val rows = display.chunked(6)
+    val pagePad = pagePadding()
 
     Column(Modifier.fillMaxSize().background(BackgroundBlack)) {
         Text(
             "Search", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 48.dp, top = 32.dp, bottom = 14.dp)
+            modifier = Modifier.padding(start = pagePad, top = 32.dp, bottom = 14.dp)
         )
         OutlinedTextField(
             value = query,
@@ -108,24 +132,14 @@ fun SearchScreen(
                 focusedBorderColor = Color.White, unfocusedBorderColor = Color(0xFF555555),
                 focusedContainerColor = Color(0xFF1C1C22), unfocusedContainerColor = Color(0xFF1C1C22)
             ),
-            modifier = Modifier.padding(start = 48.dp).fillMaxWidth(0.55f)
+            modifier = Modifier.padding(start = pagePad, end = pagePad).fillMaxWidth()
         )
         if (display.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("No matches. Try another title.", color = TextSecondary, fontSize = 17.sp)
             }
         } else {
-            TvLazyColumn(
-                Modifier.fillMaxSize().padding(top = 24.dp),
-                contentPadding = PaddingValues(horizontal = 48.dp, bottom = 40.dp),
-                verticalArrangement = Arrangement.spacedBy(28.dp)
-            ) {
-                items(rows, key = { row -> "srow-${row.hashCode()}" }) { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        row.forEach { item -> PosterCard(item = item, onClick = { onOpenDetails(item) }) }
-                    }
-                }
-            }
+            PosterGrid(display = display, topPadding = 24.dp, onOpenDetails = onOpenDetails)
         }
     }
 }

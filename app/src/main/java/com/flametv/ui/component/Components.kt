@@ -29,10 +29,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.flametv.data.database.MediaItemEntity
+import com.flametv.ui.isCompactWidth
+import com.flametv.ui.pagePadding
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.FocusYellow
 import com.flametv.ui.theme.SurfaceDark
@@ -76,8 +79,9 @@ fun MediaCard(
     onClick: () -> Unit
 ) {
     val imageUrl = item.backdropUrl.ifBlank { item.episodeStillUrl }.ifBlank { item.posterUrl }
-    Column(modifier = modifier.width(300.dp)) {
-        TvFocusCard(modifier = Modifier.height(169.dp).fillMaxWidth(), onClick = onClick) { focused ->
+    val cardWidth = if (isCompactWidth()) 240.dp else 300.dp
+    Column(modifier = modifier.width(cardWidth)) {
+        TvFocusCard(modifier = Modifier.height(cardWidth * 0.5625f).fillMaxWidth(), onClick = onClick) { focused ->
             Box(Modifier.fillMaxSize()) {
                 if (imageUrl.isNotBlank()) {
                     AsyncImage(
@@ -137,10 +141,11 @@ fun MediaCard(
 fun PosterCard(
     item: MediaItemEntity,
     modifier: Modifier = Modifier,
+    width: Dp = 160.dp,
     onClick: () -> Unit
 ) {
-    Column(modifier = modifier.width(160.dp)) {
-        TvFocusCard(modifier = Modifier.height(240.dp).fillMaxWidth(), onClick = onClick) { _ ->
+    Column(modifier = modifier.width(width)) {
+        TvFocusCard(modifier = Modifier.height(width * 1.5f).fillMaxWidth(), onClick = onClick) { _ ->
             Box(Modifier.fillMaxSize()) {
                 val imageUrl = item.posterUrl.ifBlank { item.backdropUrl }
                 if (imageUrl.isNotBlank()) {
@@ -183,6 +188,6 @@ fun SectionTitle(text: String) {
         color = Color.White,
         fontSize = 20.sp,
         fontWeight = FontWeight.Bold,
-        modifier = Modifier.padding(start = 48.dp, top = 24.dp, bottom = 12.dp)
+        modifier = Modifier.padding(start = pagePadding(), top = 24.dp, bottom = 12.dp)
     )
 }

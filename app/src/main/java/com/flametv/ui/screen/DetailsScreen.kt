@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,12 +37,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.tv.foundation.lazy.TvLazyColumn
-import androidx.tv.foundation.lazy.TvLazyRow
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import coil.compose.AsyncImage
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.episodesForShow
+import com.flametv.ui.isCompactWidth
+import com.flametv.ui.pagePadding
 import com.flametv.ui.theme.BackgroundBlack
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.SurfaceDark
@@ -71,6 +75,9 @@ fun DetailsScreen(
 
 @Composable
 private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
+    val pagePad = pagePadding()
+    val overviewEndPad = if (isCompactWidth()) pagePad else 200.dp
+    val textFraction = if (isCompactWidth()) 0.95f else 0.65f
     Column(Modifier.fillMaxSize().background(BackgroundBlack)) {
         Box(Modifier.fillMaxWidth().height(430.dp)) {
             val backdrop = item.backdropUrl.ifBlank { item.posterUrl }
@@ -84,7 +91,7 @@ private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
                     )
                 )
             )
-            Column(Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 32.dp).fillMaxWidth(0.65f)) {
+            Column(Modifier.align(Alignment.BottomStart).padding(start = pagePad, bottom = 32.dp).fillMaxWidth(textFraction)) {
                 Text(item.title, color = Color.White, fontSize = 42.sp, fontWeight = FontWeight.Bold)
                 val meta = buildString {
                     item.year?.let { append("$it  ") }
@@ -106,7 +113,7 @@ private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
         Text(
             item.overview.ifBlank { "No synopsis available. Add a TMDB API key in Server Setup to fetch artwork and descriptions." },
             color = Color(0xFFE5E5E5), fontSize = 16.sp, lineHeight = 24.sp,
-            modifier = Modifier.padding(start = 48.dp, end = 200.dp, top = 24.dp)
+            modifier = Modifier.padding(start = pagePad, end = overviewEndPad, top = 24.dp)
         )
     }
 }
@@ -124,8 +131,10 @@ private fun TvShowDetails(
     if (selectedSeason !in seasons && seasons.isNotEmpty()) selectedSeason = seasons.first()
     val seasonEpisodes = episodes.filter { (it.season ?: 1) == selectedSeason }
     val lastWatched = episodes.filter { it.positionMs > 30_000 }.maxByOrNull { it.lastPlayedAt } ?: start
+    val pagePad = pagePadding()
+    val textFraction = if (isCompactWidth()) 0.95f else 0.65f
 
-    TvLazyColumn(
+    LazyColumn(
         Modifier.fillMaxSize().background(BackgroundBlack),
         contentPadding = PaddingValues(bottom = 48.dp)
     ) {
@@ -142,7 +151,7 @@ private fun TvShowDetails(
                         )
                     )
                 )
-                Column(Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 30.dp).fillMaxWidth(0.65f)) {
+                Column(Modifier.align(Alignment.BottomStart).padding(start = pagePad, bottom = 30.dp).fillMaxWidth(textFraction)) {
                     Text(start.title, color = Color.White, fontSize = 42.sp, fontWeight = FontWeight.Bold)
                     val meta = buildString {
                         start.year?.let { append("$it  ") }
@@ -166,12 +175,12 @@ private fun TvShowDetails(
         item {
             Text(
                 "Episodes", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 48.dp, top = 28.dp, bottom = 10.dp)
+                modifier = Modifier.padding(start = pagePad, top = 28.dp, bottom = 10.dp)
             )
         }
         item {
-            TvLazyRow(
-                contentPadding = PaddingValues(horizontal = 48.dp),
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = pagePad),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(seasons, key = { "season-$it" }) { season ->
@@ -209,7 +218,7 @@ private fun SeasonChip(label: String, selected: Boolean, onClick: () -> Unit) {
 private fun EpisodeRow(episode: MediaItemEntity, onPlay: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 48.dp, vertical = 6.dp)
+        Modifier.fillMaxWidth().padding(horizontal = pagePadding(), vertical = 6.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (focused) SurfaceDark.copy(alpha = 0.9f) else Color.Transparent)
             .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(8.dp))

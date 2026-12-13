@@ -1,5 +1,6 @@
 package com.flametv
 
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -27,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -89,20 +91,26 @@ private fun FlameTvApp() {
         navController.navigate("player/${item.id}") { launchSingleTop = true }
     }
 
-    Row(Modifier.fillMaxSize().background(BackgroundBlack)) {
-        if (!isPlayer) {
-            NavigationRail(
-                currentRoute = currentRoute,
-                onSelect = { dest ->
-                    navController.navigate(dest) {
-                        popUpTo("home") { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
-                }
-            )
+    // Adaptive chrome: side rail on TV / large / landscape windows, bottom bar on
+    // compact phone windows. Recomposes automatically when a phone rotates
+    // (orientation is unrestricted in the manifest; configChanges are handled).
+    val configuration = LocalConfiguration.current
+    val isTv = (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+    val largeScreen = isTv || configuration.screenWidthDp >= 600
+    val onSelectDest: (String) -> Unit = { dest ->
+        navController.navigate(dest) {
+            popUpTo("home") { saveState = true }
+            launchSingleTop = true
+            restoreState = true
         }
-        NavHost(
+    }
+
+    Column(Modifier.fillMaxSize().background(BackgroundBlack)) {
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            if (!isPlayer && largeScreen) {
+                NavigationRail(currentRoute = currentRoute, onSelect = onSelectDest)
+            }
+            NavHost(
             navController = navController,
             startDestination = "home",
             modifier = Modifier.weight(1f).fillMaxSize()
@@ -149,6 +157,10 @@ private fun FlameTvApp() {
                 )
             }
         }
+        }
+        if (!isPlayer && !largeScreen) {
+            BottomNavBar(currentRoute = currentRoute, onSelect = onSelectDest)
+        }
     }
 }
 
@@ -170,6 +182,34 @@ private fun NavigationRail(currentRoute: String, onSelect: (String) -> Unit) {
                 selected = currentRoute == dest.route || (dest.route == "tv" && currentRoute.startsWith("details")),
                 onClick = { onSelect(dest.route) }
             )
+        }
+    }
+}
+
+/** Phone portrait navigation: bottom bar (same destinations as the TV rail). */
+@Composable
+private fun BottomNavBar(currentRoute: String, onSelect: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().background(Color(0xFF0E0E12)).padding(vertical = 6.dp)
+    ) {
+        railDestinations.forEach { dest ->
+            val selected = currentRoute == dest.route ||
+                (dest.route == "tv" && currentRoute.startsWith("details"))
+            Column(
+                Modifier.weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (selected) SurfaceDark else Color.Transparent)
+                    .focusable().clickable { onSelect(dest.route) }
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(dest.glyph, color = if (selected) Color.White else TextSecondary, fontSize = 20.sp)
+                Text(
+                    dest.label, color = if (selected) Color.White else TextSecondary,
+                    fontSize = 10.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1
+                )
+            }
         }
     }
 }

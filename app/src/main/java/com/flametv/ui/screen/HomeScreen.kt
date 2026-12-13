@@ -24,14 +24,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.tv.foundation.lazy.TvLazyColumn
-import androidx.tv.foundation.lazy.TvLazyRow
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import coil.compose.AsyncImage
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.component.MediaCard
 import com.flametv.ui.component.SectionTitle
 import com.flametv.ui.groupedShows
+import com.flametv.ui.isCompactWidth
+import com.flametv.ui.pagePadding
 import com.flametv.ui.theme.BackgroundBlack
 
 @Composable
@@ -46,8 +49,9 @@ fun HomeScreen(
     val episodes by viewModel.episodes.collectAsState()
 
     val hero = continueWatching.firstOrNull() ?: recentlyAdded.firstOrNull()
+    val pagePad = pagePadding()
 
-    TvLazyColumn(
+    LazyColumn(
         modifier = Modifier.fillMaxSize().background(BackgroundBlack),
         contentPadding = PaddingValues(bottom = 40.dp)
     ) {
@@ -71,8 +75,8 @@ fun HomeScreen(
         if (continueWatching.isNotEmpty()) {
             item { SectionTitle("Continue Watching") }
             item {
-                TvLazyRow(
-                    contentPadding = PaddingValues(horizontal = 48.dp),
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = pagePad),
                     horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp)
                 ) {
                     items(continueWatching, key = { "cw-${it.id}" }) { item ->
@@ -85,8 +89,8 @@ fun HomeScreen(
         if (recentlyAdded.isNotEmpty()) {
             item { SectionTitle("Recently Added") }
             item {
-                TvLazyRow(
-                    contentPadding = PaddingValues(horizontal = 48.dp),
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = pagePad),
                     horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp)
                 ) {
                     items(recentlyAdded.take(20), key = { "ra-${it.id}" }) { item ->
@@ -99,8 +103,8 @@ fun HomeScreen(
         if (movies.isNotEmpty()) {
             item { SectionTitle("Movies") }
             item {
-                TvLazyRow(
-                    contentPadding = PaddingValues(horizontal = 48.dp),
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = pagePad),
                     horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp)
                 ) {
                     items(movies, key = { "mv-${it.id}" }) { item ->
@@ -114,8 +118,8 @@ fun HomeScreen(
         if (shows.isNotEmpty()) {
             item { SectionTitle("TV Shows") }
             item {
-                TvLazyRow(
-                    contentPadding = PaddingValues(horizontal = 48.dp),
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = pagePad),
                     horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp)
                 ) {
                     items(shows, key = { "tv-${it.showKey}" }) { item ->
@@ -133,7 +137,8 @@ fun HomeScreen(
 
 @Composable
 private fun HeroBanner(item: MediaItemEntity, onPlay: () -> Unit, onDetails: () -> Unit) {
-    Box(Modifier.fillMaxWidth().height(420.dp)) {
+    val heroCompact = isCompactWidth()
+    Box(Modifier.fillMaxWidth().height(if (heroCompact) 300.dp else 420.dp)) {
         val backdrop = item.backdropUrl.ifBlank { item.episodeStillUrl }.ifBlank { item.posterUrl }
         if (backdrop.isNotBlank()) {
             AsyncImage(
@@ -157,8 +162,9 @@ private fun HeroBanner(item: MediaItemEntity, onPlay: () -> Unit, onDetails: () 
             )
         )
         Column(
-            Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 36.dp)
-                .fillMaxWidth(0.62f)
+            Modifier.align(Alignment.BottomStart)
+                .padding(start = pagePadding(), end = pagePadding(), bottom = 36.dp)
+                .fillMaxWidth(if (heroCompact) 0.95f else 0.62f)
         ) {
             Text(
                 text = item.title.uppercase(),
