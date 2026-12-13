@@ -8,9 +8,13 @@ import com.flametv.data.database.MediaItemEntity
 import com.flametv.data.repository.MediaRepository
 import com.flametv.data.repository.PreferencesRepository
 import com.flametv.data.repository.ServerSettings
+import com.flametv.server.MediaServerService
+import com.flametv.server.ServiceDiscovery
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -65,6 +69,31 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 _syncStatus.value = "Sync failed: ${e.message}"
             } finally {
                 _isSyncing.value = false
+            }
+        }
+    }
+
+    /**
+     * Zero-setup first run, called on every app launch:
+     *  - No saved server URL yet -> discover a FlameTV server on the Wi-Fi via
+     *    mDNS (the phone hosting the library); fall back to this device's own
+     *    built-in server at 127.0.0.1. The found URL is saved permanently.
+     *  - Either way the index is auto-synced, so a fresh install is watchable
+     *    immediately with no manual Server Setup step.
+     */
+    fun autoSetupAndSync() {
+        if (_isSyncing.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = preferences.settings.first()
+            if (saved.serverUrl.isBlank()) {
+                val found = ServiceDiscovery.discover(getApplication())
+                val url = found ?: "http://127.0.0.1:${MediaServerService.PORT}"
+                _syncStatus.value = "Auto-discovered FlameTV server at $url"
+                val withUrl = saved.copy(serverUrl = url)
+                preferences.save(withUrl)
+                syncVirtualFolder(withUrl)
+            } else {
+                syncVirtualFolder(saved)
             }
         }
     }

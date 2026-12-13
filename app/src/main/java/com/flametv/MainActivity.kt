@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -52,6 +54,7 @@ import com.flametv.ui.theme.BackgroundBlack
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.FlameTVTheme
 import com.flametv.ui.theme.SurfaceDark
+import com.flametv.server.MediaServerService
 import com.flametv.ui.theme.TextSecondary
 
 class MainActivity : ComponentActivity() {
@@ -83,6 +86,21 @@ private fun FlameTvApp() {
     val currentRoute = backStack?.destination?.route ?: "home"
     val isPlayer = currentRoute.startsWith("player")
     val isDetails = currentRoute.startsWith("details")
+
+    // Start this device's built-in media server (best-effort on TVs, where it
+    // serves an empty folder and does not advertise) and run zero-setup
+    // auto-discovery + index sync so a fresh install works immediately.
+    val serverContext = LocalContext.current
+    LaunchedEffect(Unit) {
+        MediaServerService.start(serverContext)
+        viewModel.autoSetupAndSync()
+        // Library auto-refresh: newly finished downloads appear within a
+        // minute without reopening the app or visiting Server Setup.
+        while (true) {
+            kotlinx.coroutines.delay(60_000)
+            viewModel.autoSetupAndSync()
+        }
+    }
 
     fun openDetails(item: MediaItemEntity) {
         navController.navigate("details/${item.id}") { launchSingleTop = true }

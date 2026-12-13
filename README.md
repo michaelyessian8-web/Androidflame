@@ -72,6 +72,29 @@ adb install -r /storage/emulated/0/Download/FlameTV.apk
 Launch **FlameTV** from the TV home screen (it registers `LEANBACK_LAUNCHER`),
 open **Server Setup**, sync, and play.
 
+## Zero-setup playback (no manual server entry)
+
+FlameTV is designed to be install-and-watch, permanently:
+
+1. **Phone-hosted built-in server (recommended).** Run FlameTV once on the
+   phone holding the library (canonical folder:
+   `/storage/emulated/0/FlameTV`). The APK's built-in server starts
+   automatically (foreground service, port 8100, re-started on boot) and
+   advertises itself on Wi-Fi via mDNS (`_flametv._tcp.`). Grant
+   "all files access" once in Server Setup so it can read the folder.
+   Every other FlameTV install (TV box, phone) discovers it automatically
+   on launch, saves the URL permanently, and syncs — no URL typing.
+   A single-device install just uses `http://127.0.0.1:8100`.
+2. **Termux fallback server.** `server-tools/start_media_server.sh` serves
+   the same folder on port 8000 even if the app process is closed;
+   `server-tools/auto_sync_torrents.py` finalizes finished downloads into
+   the folder (one copy kept, duplicates removed, subtitle sidecars moved
+   along). Both are hooked into Termux:Boot by `start_auto_sync.sh`.
+3. **GitHub Codespaces (cloud dev only).** `.devcontainer/` spins up a
+   cloud environment; run `.devcontainer/serve.sh` and forward port 8000.
+   Codespaces auto-stop when idle and their storage is wiped when deleted,
+   so they cannot permanently host a library — use mode 1 for that.
+
 ## Project layout
 
 ```

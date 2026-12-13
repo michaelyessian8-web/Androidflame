@@ -1,0 +1,30 @@
+{
+  "name": "FlameTV Cloud Server (Codespaces)",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "forwardPorts": [8000, 8100],
+  "portsAttributes": {
+    "8000": {
+      "label": "FlameTV media server",
+      "onAutoForward": "notify",
+      "requireLocalPort": true
+    },
+    "8100": {
+      "label": "FlameTV built-in server port",
+      "onAutoForward": "notify",
+      "requireLocalPort": true
+    }
+  },
+  "postCreateCommand": "mkdir -p videos && printf 'Put video files in this folder (or symlink a large folder here), then run: .devcontainer/serve.sh\\n' > videos/README.txt",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python"
+      ]
+    }
+  }
+}

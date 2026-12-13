@@ -1,7 +1,15 @@
 package com.flametv.ui.screen
 
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,21 +22,26 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flametv.data.repository.ServerSettings
+import com.flametv.server.MediaServerService
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.isCompactWidth
 import com.flametv.ui.pagePadding
@@ -37,21 +50,33 @@ import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.TextSecondary
 
 /**
- * Virtual Folder / Server Setup - D-pad accessible.
- * Focus fields with the remote; the TV on-screen keyboard appears for typing.
- * The free LAN server (Termux/Linux) is started outside the app - see README.
+ * Automatic library setup - no manual server entry needed.
+ *
+ * FlameTV finds its server by itself (mDNS auto-discovery, persisted
+ * permanently) and re-syncs the library automatically every minute and on
+ * every launch. This screen shows live status and controls for the built-in
+ * media server (start/stop). Manual URL entry is under "Advanced" only.
  */
 @Composable
 fun ServerSetupScreen(viewModel: LibraryViewModel) {
+    val context = LocalContext.current
     val saved by viewModel.settings.collectAsState()
     val status by viewModel.syncStatus.collectAsState()
     val syncing by viewModel.isSyncing.collectAsState()
+    val libraryItems by viewModel.allItems.collectAsState()
 
     var serverUrl by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var tmdbKey by remember { mutableStateOf("") }
     var loaded by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+
+    var serverRunning by remember { mutableStateOf(isBuiltInServerRunning(context)) }
+    var permissionTick by remember { mutableIntStateOf(0) }
+    val hasFileAccess = remember(permissionTick) {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+    }
 
     LaunchedEffect(saved) {
         if (!loaded) {
@@ -60,10 +85,29 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             password = saved.password
             tmdbKey = saved.tmdbApiKey
             loaded = true
+            // A previously saved non-auto URL means the user configured a
+            // custom server before - keep Advanced open for them.
+            if (saved.serverUrl.isNotBlank() &&
+                !saved.serverUrl.contains("127.0.0.1") &&
+                !saved.serverUrl.contains(":8100")
+            ) {
+                showAdvanced = true
+            }
         }
     }
 
-    fun current() = ServerSettings(serverUrl, username, password, tmdbKey)
+    // Reflect service state / permission grants made in system Settings.
+    LaunchedEffect(Unit) {
+        while (true) {
+            serverRunning = isBuiltInServerRunning(context)
+            permissionTick++
+            kotlinx.coroutines.delay(3_000)
+        }
+    }
+
+    fun effective(): ServerSettings =
+        if (showAdvanced) ServerSettings(serverUrl, username, password, tmdbKey)
+        else ServerSettings(saved.serverUrl, saved.username, saved.password, tmdbKey)
 
     val pagePad = pagePadding()
     val endPad = if (isCompactWidth()) pagePad else 220.dp
@@ -74,64 +118,172 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             .padding(start = pagePad, end = endPad, top = 36.dp, bottom = 48.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Virtual Folder / Server Setup", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+        Text("FlameTV Library", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Point FlameTV at your free Termux/Linux media server (HTTP/WebDAV on your Wi-Fi). " +
-                "Videos stream directly - nothing is downloaded to this box.",
+            "Automatic - no setup needed. FlameTV finds your library server on " +
+                "your Wi-Fi by itself and keeps the library updated (new downloads " +
+                "appear automatically within a minute).",
             color = TextSecondary, fontSize = 15.sp, lineHeight = 22.sp
         )
 
-        ServerField(
-            label = "Server URL",
-            value = serverUrl,
-            onChange = { serverUrl = it },
-            placeholder = "http://192.168.1.20:8000"
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth()) {
-            ServerField(
-                label = "Username (optional)", value = username,
-                onChange = { username = it }, placeholder = "Optional", modifier = Modifier.weight(1f)
-            )
-            ServerField(
-                label = "Password (optional)", value = password,
-                onChange = { password = it }, placeholder = "Optional", password = true,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        ServerField(
-            label = "TMDB API Key (free, themoviedb.org)",
-            value = tmdbKey,
-            onChange = { tmdbKey = it },
-            placeholder = "Paste your free TMDB API key for posters/episode art"
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.padding(top = 8.dp)) {
-            Button(
-                onClick = { viewModel.saveSettings(current()) },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
-                modifier = Modifier.height(50.dp)
-            ) { Text("Save Settings", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-
-            Button(
-                onClick = { viewModel.syncVirtualFolder(current()) },
-                enabled = !syncing,
-                colors = ButtonDefaults.buttonColors(containerColor = FlameRed, contentColor = Color.White),
-                modifier = Modifier.height(50.dp)
-            ) {
-                Text(if (syncing) "Syncing…" else "Sync Virtual Folder", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        // Live status panel -------------------------------------------------
+        Box(
+            Modifier.fillMaxWidth()
+                .background(Color(0xFF0E0E12), androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
+                .padding(18.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "Library server: " + saved.serverUrl.ifBlank { "auto-discovering on your Wi-Fi…" },
+                    color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "${libraryItems.size} video(s) in library" +
+                        if (syncing) " · syncing…" else "",
+                    color = TextSecondary, fontSize = 14.sp
+                )
+                Text(status, color = Color(0xFF8BC34A), fontSize = 14.sp)
             }
         }
 
-        Text(status, color = Color(0xFF8BC34A), fontSize = 15.sp, modifier = Modifier.padding(top = 6.dp))
+        // Built-in server controls -----------------------------------------
+        Text(
+            "Built-in server: " + if (serverRunning) "running" else "stopped",
+            color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold
+        )
+        Text(
+            "When running, this device serves /storage/emulated/0/FlameTV on " +
+                "port 8100 and TVs find it automatically. It starts by itself " +
+                "when the app opens and after reboot - start/stop it here anytime.",
+            color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Button(
+                onClick = {
+                    MediaServerService.start(context)
+                    serverRunning = true
+                },
+                enabled = !serverRunning,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+                modifier = Modifier.height(50.dp)
+            ) { Text("Start built-in server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+            Button(
+                onClick = {
+                    MediaServerService.stop(context)
+                    serverRunning = false
+                },
+                enabled = serverRunning,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+                modifier = Modifier.height(50.dp)
+            ) { Text("Stop built-in server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        }
+
+        if (hasFileAccess) {
+            Text(
+                "File access: granted ✓ (built-in server can read the FlameTV folder)",
+                color = Color(0xFF8BC34A), fontSize = 14.sp
+            )
+        } else {
+            Text(
+                "File access: needed once so the built-in server can read " +
+                    "/storage/emulated/0/FlameTV (Android security prompt, one time only).",
+                color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp
+            )
+            Button(
+                onClick = {
+                    try {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:" + context.packageName)
+                            )
+                        )
+                    } catch (e: Exception) {
+                        // Settings screen unavailable on this device.
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+                modifier = Modifier.height(50.dp)
+            ) { Text("Grant file access", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        }
+
+        // Manual sync (automatic sync also runs on launch + every minute) --
+        Button(
+            onClick = { viewModel.syncVirtualFolder(effective()) },
+            enabled = !syncing,
+            colors = ButtonDefaults.buttonColors(containerColor = FlameRed, contentColor = Color.White),
+            modifier = Modifier.height(50.dp)
+        ) {
+            Text(if (syncing) "Syncing…" else "Sync library now", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+
+        // Artwork (optional) -------------------------------------------------
+        ServerField(
+            label = "TMDB API Key (optional, free at themoviedb.org/settings/api)",
+            value = tmdbKey,
+            onChange = { tmdbKey = it },
+            placeholder = "Paste key for posters and episode art"
+        )
+
+        // Advanced: manual server URL ---------------------------------------
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = showAdvanced, onCheckedChange = { showAdvanced = it })
+            Text(
+                "Advanced: use a custom server URL instead of auto-discovery",
+                color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 12.dp)
+            )
+        }
+        if (showAdvanced) {
+            ServerField(
+                label = "Server URL",
+                value = serverUrl,
+                onChange = { serverUrl = it },
+                placeholder = "http://192.168.1.20:8000"
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth()) {
+                ServerField(
+                    label = "Username (optional)", value = username,
+                    onChange = { username = it }, placeholder = "Optional", modifier = Modifier.weight(1f)
+                )
+                ServerField(
+                    label = "Password (optional)", value = password,
+                    onChange = { password = it }, placeholder = "Optional", password = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Button(
+                onClick = { viewModel.saveSettings(effective()) },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+                modifier = Modifier.height(50.dp)
+            ) { Text("Save custom server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        }
 
         Text(
-            "Start the free server on Termux/Linux:\n" +
-                "mkdir -p ~/torrents && cd ~/torrents\n" +
-                "python3 -m http.server 8000   (or: rclone serve webdav ~/torrents --addr :8080)\n" +
-                "Drop .mkv/.mp4 files into ~/torrents, keep phones on the same Wi-Fi, then Sync.",
+            "How it stays automatic:\n" +
+                "• The built-in server advertises \"FlameTV\" on your Wi-Fi; every " +
+                "FlameTV install discovers it on launch and remembers it permanently.\n" +
+                "• On the hosting phone, the auto-sync watcher (Termux) moves each " +
+                "finished torrent download into /storage/emulated/0/FlameTV and " +
+                "removes duplicates from Download.\n" +
+                "• Apps re-sync their library on launch and every minute, so new " +
+                "videos appear without opening this screen.",
             color = TextSecondary, fontSize = 13.sp, lineHeight = 20.sp,
-            modifier = Modifier.padding(top = 16.dp)
+            modifier = Modifier.padding(top = 10.dp)
         )
+    }
+}
+
+private fun isBuiltInServerRunning(context: Context): Boolean {
+    return try {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        @Suppress("DEPRECATION")
+        am.getRunningServices(Int.MAX_VALUE).any {
+            it.service.className == MediaServerService::class.java.name
+        }
+    } catch (e: Exception) {
+        false
     }
 }
 

@@ -105,7 +105,9 @@ class MediaRepository(private val dao: MediaItemDao) {
     ) {
         // Unique titles only - one TMDB lookup per show/movie.
         val seasonCache = mutableMapOf<String, com.flametv.data.network.TmdbSeason>()
-        items.filter { !it.isTv }.forEach { item ->
+        // Skip already-enriched items so periodic auto-sync stays cheap
+        // (no TMDB calls for artwork we already have).
+        items.filter { !it.isTv && it.tmdbId == null }.forEach { item ->
             try {
                 val hit = TmdbClient.api.searchMovies(apiKey, item.title, item.year)
                     .results.firstOrNull()
@@ -126,7 +128,9 @@ class MediaRepository(private val dao: MediaItemDao) {
             } catch (_: Exception) { /* offline / bad key: keep parsed metadata */ }
         }
 
-        items.filter { it.isTv }.groupBy { it.title.lowercase() }.forEach { (_, eps) ->
+        items.filter { it.isTv }.groupBy { it.title.lowercase() }
+            .filter { (_, eps) -> eps.any { it.tmdbId == null } }
+            .forEach { (_, eps) ->
             val first = eps.first()
             try {
                 val hit = TmdbClient.api.searchTv(apiKey, first.title).results.firstOrNull()
