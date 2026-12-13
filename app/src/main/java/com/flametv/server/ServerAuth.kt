@@ -57,7 +57,7 @@ object ServerAuth {
         if (!existing.isNullOrBlank()) return existing
         val bytes = ByteArray(24)
         SecureRandom().nextBytes(bytes)
-        val token = bytes.joinToString("") { "%02x".format(it) }
+        val token = bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
         p.edit().putString(KEY_TOKEN, token).apply()
         return token
     }

@@ -139,7 +139,7 @@ object UpdateChecker {
                 digest.update(buf, 0, read)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
     }
 
     /**
@@ -193,7 +193,7 @@ object UpdateChecker {
                     }
                 }
             }
-            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
             val expected = release.sha256
             check(expected == null || actual.equals(expected, ignoreCase = true)) {
                 "Update checksum mismatch - refusing to install"

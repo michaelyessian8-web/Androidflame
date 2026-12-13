@@ -106,6 +106,86 @@ FlameTV is designed to be install-and-watch, permanently:
    confirmation for every app, so install FlameTV once and updates arrive
    by themselves after that.
 
+## Security model
+
+FlameTV's servers are for your **home LAN only** — they are never bound
+to `0.0.0.0` and must never be port-forwarded to the internet:
+
+- **Built-in server (port 8100)** binds loopback + your device's
+  private Wi-Fi address only, requires HTTP Basic auth on every
+  request (401 otherwise), serves GET/HEAD only, caps connections and
+  header size, and cannot escape the library folder (canonical-path
+  containment, including same-prefix sibling tricks like
+  `../FlameTV-secret/`). By default each install generates a random
+  token and advertises it in its mDNS TXT record, so other FlameTV
+  installs on the same Wi-Fi pair automatically while browsers and
+  internet scanners get 401. Set a username/password in
+  **Server Setup → Advanced** for real LAN protection: that password
+  then protects this device's server (enter it on each TV; restart the
+  built-in server to apply). Note the token is readable by anything on
+  the LAN that speaks mDNS — it stops casual/internet exposure, not a
+  determined attacker already on your Wi-Fi.
+- **Termux fallback server (port 8000)** (`serve_library.py`) binds
+  the LAN IP only and optionally requires Basic auth if
+  `~/.flametv_server_password` exists (username `flametv`). The Docker
+  drive defaults to a loopback host port; Codespaces serving must stay
+  **Private** visibility (never Public — set `FLAMETV_PASSWORD` first
+  if you ever need otherwise).
+- **Credentials never travel in plaintext to the internet.** The
+  server password is only sent over HTTPS or to private/LAN/loopback
+  hosts, plain-HTTP server URLs pointing at public addresses are
+  refused, HTTPS uses system trust anchors only (a user-installed CA
+  cannot MITM TMDB/update traffic), and backups are disabled so the
+  TMDB key and server password in local settings can't be extracted
+  via `adb backup`.
+- **App updates are verified**: downloads must be HTTPS from GitHub
+  hosts (checked on every redirect hop), are size-capped, written to
+  a temp file, SHA-256-verified against the release asset digest when
+  published, and only then offered to the system installer. A
+  tampered or truncated APK is discarded, never installed.
+
+Residual risk, honestly: LAN streaming is plain HTTP, so on an
+untrusted/shared Wi-Fi a sniffing attacker on that network could see
+traffic (and Basic credentials). On networks you don't fully trust,
+set the Advanced password and prefer private/home Wi-Fi.
+
+## If Termux keeps closing (servers stop, downloads stop syncing)
+
+Android kills background apps aggressively, and Android 12+ also has a
+**phantom-process limiter** that kills Termux/proot child processes —
+the classic "Termux keeps closing" cause. Fix it once:
+
+1. **Settings → Apps → Termux → Battery → Unrestricted.** Also turn
+   OFF "Pause app activity if unused" / "Remove permissions if app
+   unused" on the same page (Moto/Android 16).
+2. In Recents, long-press Termux → lock / "Keep open", and don't
+   swipe it away — swiping force-stops everything inside it.
+3. Keep **Termux:Boot** (F-Droid) installed so the servers restart
+   after reboot.
+4. Phantom-process killer, once from a PC with the phone on USB
+   debugging (or via Shizuku): `adb shell settings put global max_phantom_processes 2147483647`
+5. Use Termux from **F-Droid/GitHub only** — never the Play Store
+   build (ancient, gets killed constantly).
+
+`server-tools/keep_termux_alive.sh` does everything possible from
+inside Termux (wake lock, restarts dead servers, probes ports, prints
+the exact adb/manual steps) — run it any time things die:
+`sh ~/server-tools/keep_termux_alive.sh --open-settings`.
+
+## Easiest TV install (no ADB, no passwords)
+
+With either server running on your home Wi-Fi, open this address in the
+TV's browser (or the Downloader app):
+
+- Built-in app server: `http://<phone-lan-ip>:8100/download`
+- Termux fallback server: `http://<phone-lan-ip>:8000/download`
+
+One big **Download FlameTV.apk** button — the APK needs no password
+(it is the same public file as on GitHub Releases); your videos stay
+protected. Tap Install, open FlameTV, done: discovery, sync and future
+updates are automatic. The exact address for your phone also appears in
+**Server Setup → "Put FlameTV on a TV"**.
+
 ## Project layout
 
 ```
@@ -124,5 +204,7 @@ app/src/main/java/com/flametv/
     └── screen/                      # Home, Details, Library/Search, ServerSetup, Player
 ```
 
-Manifest declares `LEANBACK_LAUNCHER` and `android:usesCleartextTraffic="true"`
-(required for plain `http://` LAN streaming).
+Manifest declares `LEANBACK_LAUNCHER`. Plain `http://` LAN streaming is
+permitted via `res/xml/network_security_config.xml` (system trust
+anchors only, no backups); credentials are gated to HTTPS/private
+hosts in code — see *Security model* above.

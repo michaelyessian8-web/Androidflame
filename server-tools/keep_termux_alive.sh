@@ -63,11 +63,29 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
     sh "$HOME/start_media_server.sh" 2>/dev/null || echo "  media server starter not found"
 python3 - <<'EOF' 2>/dev/null || echo "  (port probe unavailable)"
 import socket
+# Servers bind the LAN IP (not 0.0.0.0/loopback), so probe every local
+# address this device has, loopback included.
+hosts = ["127.0.0.1"]
+try:
+    hosts += socket.gethostbyname_ex(socket.gethostname())[2]
+except Exception:
+    pass
+try:
+    import subprocess
+    hosts += subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split()
+except Exception:
+    pass
+hosts = list(dict.fromkeys(hosts))
 for name, port in (("media server (Termux fallback)", 8000), ("built-in app server", 8100)):
-    s = socket.socket(); s.settimeout(1)
-    ok = s.connect_ex(("127.0.0.1", port)) == 0
-    print(f"  {name} port {port}: {'LISTENING' if ok else 'not listening (starts when Termux/flametv app runs)'}")
-    s.close()
+    ok = False
+    for h in hosts:
+        s = socket.socket(); s.settimeout(1)
+        if s.connect_ex((h, port)) == 0:
+            ok = True
+        s.close()
+        if ok:
+            break
+    print(f"  {name} port {port}: {'LISTENING' if ok else 'not listening (starts when Termux/FlameTV app runs)'}")
 EOF
 
 echo "== Manual steps that need your finger (see header of this script) =="
