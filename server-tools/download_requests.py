@@ -108,6 +108,7 @@ def load_config():
         "transmission_user": "",
         "transmission_pass": "",
         "rss_feeds": [],
+        "json_api_sources": [],
         "min_score": 60,
         "use_incomplete_dir": True,
         "incomplete_dir": None,
@@ -138,6 +139,12 @@ def load_config():
     if isinstance(feeds, str):
         feeds = [feeds]
     cfg["rss_feeds"] = [f for f in feeds if isinstance(f, str) and f.strip()]
+    api_sources = cfg.get("json_api_sources") or []
+    if isinstance(api_sources, str):
+        api_sources = [api_sources]
+    cfg["json_api_sources"] = [
+        f for f in api_sources if isinstance(f, str) and f.strip()
+    ]
     try:
         cfg["min_score"] = int(cfg.get("min_score", 60))
     except (TypeError, ValueError):
@@ -334,6 +341,84 @@ def best_link(entries, request, min_score):
 
 
 # --------------------------------------------------------------------------
+# JSON API sources (user-configured, title-targeted; e.g. a TPB search API)
+# --------------------------------------------------------------------------
+
+def api_query_for(request):
+    """Search text for a title-targeted API source."""
+    parts = []
+    title = (request.get("title") or "").strip()
+    if title:
+        parts.append(title)
+    media_type = (request.get("mediaType") or "movie").lower()
+    season, episode = request.get("season"), request.get("episode")
+    if media_type == "tv" and season is not None:
+        if episode is not None:
+            parts.append(f"S{int(season):02d}E{int(episode):02d}")
+        else:
+            parts.append(f"S{int(season):02d}")
+    elif isinstance(request.get("year"), int):
+        parts.append(str(request["year"]))
+    return " ".join(parts).strip()
+
+
+def parse_api_entries(data):
+    """Normalise a JSON search response to [{title, magnets, torrents}].
+
+    Accepts the common shapes: a bare list, or an object wrapping one under
+    results/items/data. Each hit may carry info_hash/hash/infoHash (turned
+    into a magnet), a magnet field, or a direct torrent URL.
+    """
+    try:
+        obj = json.loads(data)
+    except (ValueError, TypeError):
+        return []
+    if isinstance(obj, dict):
+        items = obj.get("results") or obj.get("items") or obj.get("data") or []
+    elif isinstance(obj, list):
+        items = obj
+    else:
+        return []
+    entries = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("title") or "").strip()
+        if not name:
+            continue
+        magnets, torrents = [], []
+        magnet_field = str(item.get("magnet") or "").strip()
+        if magnet_field.lower().startswith("magnet:"):
+            magnets.append(magnet_field)
+        info_hash = str(
+            item.get("info_hash") or item.get("infoHash")
+            or item.get("hash") or item.get("hashString") or ""
+        ).strip().lower()
+        # Skip the all-zero placeholder row search APIs return for no hits.
+        if info_hash and len(info_hash) >= 32 and set(info_hash) != {"0"}:
+            magnets.append(f"magnet:?xt=urn:btih:{info_hash}")
+        for key in ("torrent_url", "torrentUrl", "download_url"):
+            value = str(item.get(key) or "").strip()
+            if value.lower().startswith(("http://", "https://")):
+                torrents.append(value)
+        if magnets or torrents:
+            entries.append(
+                {"title": name, "magnets": magnets, "torrents": torrents}
+            )
+    return entries
+
+
+def fetch_api_entries(template, request):
+    query = urllib.parse.quote_plus(api_query_for(request))
+    if "{q}" in template:
+        url = template.replace("{q}", query)
+    else:
+        sep = "&" if "?" in template else "?"
+        url = template + sep + "q=" + query
+    return parse_api_entries(fetch_bytes(url))
+
+
+# --------------------------------------------------------------------------
 # Transmission RPC (loopback only by default)
 # --------------------------------------------------------------------------
 
@@ -432,36 +517,63 @@ def resolve_request(request, cfg, feed_cache, transmission):
         link = request["torrentUrl"].strip()
         detail = "torrent URL supplied with the request"
     else:
-        feeds = cfg.get("rss_feeds") or []
-        if not feeds:
-            update_status(
-                cfg, request["key"], "no-source",
-                "add feeds to rss_feeds in ~/flametv-automation.json "
-                "or paste a magnet in Discover",
-            )
-            return "no-source"
-        entries = []
-        for feed in feeds:
-            if feed not in feed_cache:
+        link = ""
+        detail = ""
+        # Title-targeted API sources first (e.g. a TPB search API the user
+        # configured in json_api_sources); RSS feeds are the fallback.
+        best_api = None
+        for source in cfg.get("json_api_sources") or []:
+            cache_key = ("api", source, api_query_for(request).lower())
+            if cache_key not in feed_cache:
                 try:
-                    feed_cache[feed] = parse_feed(fetch_bytes(feed))
-                    log(f"feed loaded: {feed} ({len(feed_cache[feed])} item(s))")
-                except Exception as error:  # noqa: BLE001 - one bad feed must not stop the rest
-                    log(f"feed failed: {feed}: {error}")
-                    feed_cache[feed] = []
-            entries.extend(feed_cache[feed])
-        if not entries:
-            update_status(cfg, request["key"], "no-source", "no usable RSS items")
-            return "no-source"
-        best = best_link(entries, request, cfg["min_score"])
-        if not best:
-            update_status(
-                cfg, request["key"], "no-source",
-                "no RSS item matched the title closely enough",
+                    feed_cache[cache_key] = fetch_api_entries(source, request)
+                    log(
+                        f"api source loaded: {source} "
+                        f"({len(feed_cache[cache_key])} item(s))"
+                    )
+                except Exception as error:  # noqa: BLE001 - one bad source must not stop the rest
+                    log(f"api source failed: {source}: {error}")
+                    feed_cache[cache_key] = []
+            candidate = best_link(
+                feed_cache[cache_key], request, cfg["min_score"]
             )
-            return "no-source"
-        value, _is_magnet, title, link = best
-        detail = f"RSS match score {value}: {title}"
+            if candidate and (best_api is None or candidate[0] > best_api[0]):
+                best_api = candidate
+        if best_api:
+            value, _is_magnet, title, link = best_api
+            detail = f"API match score {value}: {title}"
+        else:
+            feeds = cfg.get("rss_feeds") or []
+            if not feeds:
+                update_status(
+                    cfg, request["key"], "no-source",
+                    "add feeds to rss_feeds or a search API to "
+                    "json_api_sources in ~/flametv-automation.json, "
+                    "or paste a magnet in Discover",
+                )
+                return "no-source"
+            entries = []
+            for feed in feeds:
+                if feed not in feed_cache:
+                    try:
+                        feed_cache[feed] = parse_feed(fetch_bytes(feed))
+                        log(f"feed loaded: {feed} ({len(feed_cache[feed])} item(s))")
+                    except Exception as error:  # noqa: BLE001 - one bad feed must not stop the rest
+                        log(f"feed failed: {feed}: {error}")
+                        feed_cache[feed] = []
+                entries.extend(feed_cache[feed])
+            if not entries:
+                update_status(cfg, request["key"], "no-source", "no usable RSS items")
+                return "no-source"
+            best = best_link(entries, request, cfg["min_score"])
+            if not best:
+                update_status(
+                    cfg, request["key"], "no-source",
+                    "no RSS item matched the title closely enough",
+                )
+                return "no-source"
+            value, _is_magnet, title, link = best
+            detail = f"RSS match score {value}: {title}"
 
     result, info = transmission.add(link, cfg["media_dir"])
     state = "duplicate" if result == "duplicate" else "downloading"

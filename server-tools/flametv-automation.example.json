@@ -6,5 +6,6 @@
   "rss_feeds": [
     "https://example.test/feed.xml"
   ],
-  "min_score": 60
+  "min_score": 60,
+  "json_api_sources": []
 }

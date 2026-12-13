@@ -165,6 +165,13 @@ sh ~/server-tools/start_download_requests.sh
 - `download_requests.py` matches the request against the RSS feeds, or uses
   the pasted link, and adds it to Transmission with
   `download-dir=<virtual folder>`.
+- Title-targeted search APIs can also be configured via
+  `"json_api_sources": ["https://…/q.php?q={q}…"]` in
+  `~/flametv-automation.json` (the worker builds a magnet from each hit's
+  info hash and scores it with the same title matching). TPB's legacy
+  `rss.php` feeds now redirect to its homepage, so a search-API template
+  is the working way to use TPB as a source. Nothing is hard-coded in the
+  app — sources live only in your local config, for feeds you may use.
 - Finished files are served immediately; `auto_sync_torrents.py` removes
   duplicate copies and moves sidecar subtitles.
 - Storage: set `FLAMETV_MEDIA_DIR=/path/to/mount` (SD card or network
