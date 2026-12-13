@@ -126,8 +126,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val info = UpdateChecker.fetchLatest()
-                val current = getApplication().packageManager
-                    .getPackageInfo(getApplication().packageName, 0).versionName ?: ""
+                val app = getApplication<Application>()
+                val current = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: ""
                 if (info != null && UpdateChecker.isNewer(info.tagName, current)) {
                     _latestRelease.value = info
                     _updateStatus.value = "Update ${info.tagName} is available."
