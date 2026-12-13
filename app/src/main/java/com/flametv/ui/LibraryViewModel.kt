@@ -10,6 +10,8 @@ import com.flametv.data.repository.PreferencesRepository
 import com.flametv.data.repository.ServerSettings
 import com.flametv.server.MediaServerService
 import com.flametv.server.ServiceDiscovery
+import com.flametv.update.ReleaseInfo
+import com.flametv.update.UpdateChecker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +48,18 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     val syncStatus: StateFlow<String> = _syncStatus
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing
+
+    private val _latestRelease = MutableStateFlow<ReleaseInfo?>(null)
+    val latestRelease: StateFlow<ReleaseInfo?> = _latestRelease
+
+    private val _updateProgress = MutableStateFlow<Float?>(null)
+    val updateProgress: StateFlow<Float?> = _updateProgress
+
+    private val _updateStatus = MutableStateFlow("")
+    val updateStatus: StateFlow<String> = _updateStatus
+
+    @Volatile
+    private var lastUpdateCheckAt = 0L
 
     fun saveSettings(settings: ServerSettings) {
         viewModelScope.launch { preferences.save(settings) }
@@ -85,6 +99,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (_isSyncing.value) return
         viewModelScope.launch(Dispatchers.IO) {
             val saved = preferences.settings.first()
+            checkForUpdates()
             if (saved.serverUrl.isBlank()) {
                 val found = ServiceDiscovery.discover(getApplication())
                 val url = found ?: "http://127.0.0.1:${MediaServerService.PORT}"
@@ -94,6 +109,57 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 syncVirtualFolder(withUrl)
             } else {
                 syncVirtualFolder(saved)
+            }
+        }
+    }
+
+    /**
+     * Checks GitHub Releases for a newer FlameTV than the installed version.
+     * Automatic calls are throttled to once per 6 hours (per process), so the
+     * every-minute library refresh never hammers the GitHub API. Manual calls
+     * from Server Setup force a fresh check.
+     */
+    fun checkForUpdates(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastUpdateCheckAt < 6 * 60 * 60 * 1000L) return
+        lastUpdateCheckAt = now
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val info = UpdateChecker.fetchLatest()
+                val current = getApplication().packageManager
+                    .getPackageInfo(getApplication().packageName, 0).versionName ?: ""
+                if (info != null && UpdateChecker.isNewer(info.tagName, current)) {
+                    _latestRelease.value = info
+                    _updateStatus.value = "Update ${info.tagName} is available."
+                } else if (force) {
+                    _updateStatus.value = "FlameTV is up to date (installed version $current)."
+                }
+            } catch (e: Exception) {
+                if (force) _updateStatus.value = "Update check failed: ${e.message}"
+            }
+        }
+    }
+
+    /** Downloads the update APK in the background, then opens the installer. */
+    fun downloadAndInstallUpdate(release: ReleaseInfo) {
+        val app = getApplication<Application>()
+        if (!UpdateChecker.canInstall(app)) {
+            _updateStatus.value = "Allow installs for FlameTV in system Settings, then tap Update again."
+            UpdateChecker.openInstallPermissionSettings(app)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _updateProgress.value = 0f
+            try {
+                val apk = UpdateChecker.downloadApk(app, release) { p ->
+                    _updateProgress.value = p
+                }
+                _updateProgress.value = null
+                _updateStatus.value = "Downloaded ${release.tagName} - confirm Install to finish updating."
+                UpdateChecker.install(app, apk)
+            } catch (e: Exception) {
+                _updateProgress.value = null
+                _updateStatus.value = "Update download failed: ${e.message}"
             }
         }
     }

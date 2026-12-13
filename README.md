@@ -94,6 +94,12 @@ FlameTV is designed to be install-and-watch, permanently:
    cloud environment; run `.devcontainer/serve.sh` and forward port 8000.
    Codespaces auto-stop when idle and their storage is wiped when deleted,
    so they cannot permanently host a library — use mode 1 for that.
+4. **Automatic app updates.** Installed apps check GitHub Releases on launch
+   (throttled to every 6 hours; manual check in Server Setup). A newer
+   tagged release (`vX.Y.Z`) is downloaded in the background and installed
+   with one tap on the system installer — Android requires that final
+   confirmation for every app, so install FlameTV once and updates arrive
+   by themselves after that.
 
 ## Project layout
 

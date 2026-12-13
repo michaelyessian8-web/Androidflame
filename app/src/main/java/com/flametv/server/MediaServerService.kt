@@ -79,8 +79,8 @@ class MediaServerService : Service() {
                 port = PORT
             }
             val listener = object : NsdManager.RegistrationListener {
-                override fun onRegistrationError(info: NsdServiceInfo?, errorCode: Int) {}
-                override fun onUnregistrationError(info: NsdServiceInfo?, errorCode: Int) {}
+                override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
+                override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
                 override fun onServiceRegistered(info: NsdServiceInfo?) {}
                 override fun onServiceUnregistered(info: NsdServiceInfo?) {}
             }

@@ -64,6 +64,15 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
     val status by viewModel.syncStatus.collectAsState()
     val syncing by viewModel.isSyncing.collectAsState()
     val libraryItems by viewModel.allItems.collectAsState()
+    val updateStatus by viewModel.updateStatus.collectAsState()
+    val appVersion = remember {
+        try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
+        } catch (e: Exception) {
+            "?"
+        }
+    }
 
     var serverUrl by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
@@ -217,6 +226,21 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
         ) {
             Text(if (syncing) "Syncing…" else "Sync library now", fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
+
+        // App updates (automatic from GitHub Releases) ----------------------
+        Button(
+            onClick = { viewModel.checkForUpdates(force = true) },
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+            modifier = Modifier.height(50.dp)
+        ) { Text("Check for app updates", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+        Text(
+            "Installed version: $appVersion. New versions are checked automatically " +
+                "on launch, downloaded in the background, and only ask for one tap " +
+                "on the system Install button (Android requires that confirmation " +
+                "for every app). " + updateStatus.ifBlank { "Install once - updates arrive by themselves." },
+            color = TextSecondary, fontSize = 13.sp, lineHeight = 20.sp
+        )
 
         // Artwork (optional) -------------------------------------------------
         ServerField(

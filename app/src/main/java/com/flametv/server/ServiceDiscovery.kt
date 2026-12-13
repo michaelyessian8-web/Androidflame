@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Finds a FlameTV media server on the local Wi-Fi via mDNS (_flametv._tcp.),
@@ -18,7 +19,7 @@ object ServiceDiscovery {
     fun discover(context: Context, timeoutMs: Long = 6000): String? {
         val manager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return null
         val latch = CountDownLatch(1)
-        @Volatile var result: String? = null
+        val resultRef = AtomicReference<String?>(null)
 
         val resolveListener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
@@ -31,7 +32,7 @@ object ServiceDiscovery {
                     val host = serviceInfo.host?.hostAddress
                     if (!host.isNullOrBlank() && serviceInfo.port > 0) {
                         val h = if (host.contains(':')) "[$host]" else host
-                        result = "http://$h:${serviceInfo.port}"
+                        resultRef.set("http://$h:${serviceInfo.port}")
                     }
                 } catch (e: Exception) {
                     // resolved with unusable address; treat as not found
@@ -79,6 +80,6 @@ object ServiceDiscovery {
         } catch (e: Exception) {
             // ignore
         }
-        return result
+        return resultRef.get()
     }
 }

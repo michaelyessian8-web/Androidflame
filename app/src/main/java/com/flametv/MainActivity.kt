@@ -14,9 +14,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
@@ -86,6 +92,10 @@ private fun FlameTvApp() {
     val currentRoute = backStack?.destination?.route ?: "home"
     val isPlayer = currentRoute.startsWith("player")
     val isDetails = currentRoute.startsWith("details")
+
+    val latestRelease by viewModel.latestRelease.collectAsState()
+    val updateProgress by viewModel.updateProgress.collectAsState()
+    var dismissedUpdateTag by remember { mutableStateOf<String?>(null) }
 
     // Start this device's built-in media server (best-effort on TVs, where it
     // serves an empty folder and does not advertise) and run zero-setup
@@ -180,6 +190,36 @@ private fun FlameTvApp() {
             BottomNavBar(currentRoute = currentRoute, onSelect = onSelectDest)
         }
     }
+
+    // Automatic app update: downloaded in the background from GitHub
+    // Releases; only the final system Install confirmation needs a tap.
+    latestRelease
+        ?.takeIf { !isPlayer && dismissedUpdateTag != it.tagName }
+        ?.let { release ->
+            AlertDialog(
+                onDismissRequest = { dismissedUpdateTag = release.tagName },
+                title = { Text("FlameTV ${release.tagName} is available") },
+                text = {
+                    Column {
+                        Text("A newer version was downloaded from the internet. Install it now? Your library settings and watch progress are kept.")
+                        updateProgress?.let { p ->
+                            Spacer(Modifier.height(16.dp))
+                            LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                            Text("Downloading update… ${(p * 100).toInt()}%")
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.downloadAndInstallUpdate(release) },
+                        enabled = updateProgress == null
+                    ) { Text(if (updateProgress != null) "Updating…" else "Update now") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { dismissedUpdateTag = release.tagName }) { Text("Later") }
+                }
+            )
+        }
 }
 
 @Composable
