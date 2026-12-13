@@ -134,6 +134,22 @@ FlameTV is designed to be install-and-watch, permanently:
 
 ## Automatic downloads (phone only)
 
+**One command does the whole Termux setup** (installs Transmission, writes
+its loopback-only settings, creates the queue/incomplete folders, restarts
+every service by pidfile, verifies the live servers, and installs a
+Termux:Boot entry):
+
+```bash
+sh ~/server-tools/setup_all.sh
+```
+
+Re-running it is always safe (idempotent): existing
+`~/flametv-automation.json` is never overwritten. The only steps no script
+can do for you are the Android "All files access" toggle + free TMDB key
+in the app, and (optionally) your own RSS feed URLs.
+
+Manual equivalent, if you prefer step by step:
+
 The phone app can queue a title; the TV cannot. One-time Termux setup:
 
 ```bash

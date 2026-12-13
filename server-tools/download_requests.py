@@ -580,6 +580,7 @@ def run_once(cfg):
         except Exception as error:  # noqa: BLE001 - report and continue the queue
             update_status(cfg, request["key"], "error", str(error))
             log(f"ERROR       {label}: {error}")
+            handled += 1
     return handled
 
 
