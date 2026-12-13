@@ -7,6 +7,10 @@
 # PRIVACY: binds ONLY to this device's Wi-Fi/LAN IPv4 address - never
 # 0.0.0.0 - so the library is reachable from your home LAN only, never
 # from the internet or other networks. Never port-forward this server.
+#
+# Uses serve_library.py when available (real HTTP Range 206/416 for
+# streaming/seeking; listings stay in the relative-href format the app
+# crawler parses). Falls back to python3 -m http.server otherwise.
 LIB="/storage/emulated/0/FlameTV"
 PIDFILE="$HOME/media_server.pid"
 mkdir -p "$LIB"
@@ -21,6 +25,17 @@ command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 IP=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')
 [ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
 BIND="${IP:-127.0.0.1}"
-nohup python3 -m http.server 8000 --bind "$BIND" --directory "$LIB" > "$HOME/media_server.log" 2>&1 &
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SRV_PY=""
+for cand in "$SCRIPT_DIR/serve_library.py" "$HOME/serve_library.py"; do
+    if [ -f "$cand" ]; then SRV_PY="$cand"; break; fi
+done
+if [ -n "$SRV_PY" ]; then
+    nohup python3 "$SRV_PY" --port 8000 --bind "$BIND" --directory "$LIB" > "$HOME/media_server.log" 2>&1 &
+    KIND="serve_library.py"
+else
+    nohup python3 -m http.server 8000 --bind "$BIND" --directory "$LIB" > "$HOME/media_server.log" 2>&1 &
+    KIND="http.server fallback"
+fi
 echo $! > "$PIDFILE"
-echo "media server started (pid $!), serving $LIB on http://$BIND:8000 (home LAN only)"
+echo "media server started (pid $!), serving $LIB on http://$BIND:8000 (home LAN only, $KIND)"

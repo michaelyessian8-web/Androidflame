@@ -1,0 +1,10 @@
+.git
+.gradle
+**/build
+*.apk
+*.aab
+docker/library
+library
+videos
+*.mkv
+*.mp4

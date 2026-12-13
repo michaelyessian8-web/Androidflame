@@ -39,8 +39,9 @@ docker compose restart     # restart
 
 Docker needs a Linux daemon and cannot run directly on Android. The
 identical setup is already running natively here: the same library folder
-(`/storage/emulated/0/FlameTV`) served by `python3 -m http.server 8000`
-(`~/start_media_server.sh`, stop with `~/stop_auto_sync.sh`). The Docker
-files above are for any Linux box, NAS, mini-PC or cloud VM — and also work
+(`/storage/emulated/0/FlameTV`) served by the hardened `serve_library.py`
+(real HTTP Range for streaming/seeking) via `~/start_media_server.sh`
+(stop everything with `~/stop_auto_sync.sh`). The Docker files above are
+for any Linux box, NAS, mini-PC or cloud VM — and also work
 inside a GitHub Codespace (Docker is available there), where the forwarded
 port 8000 becomes a public `https://…-8000.app.github.dev` URL.

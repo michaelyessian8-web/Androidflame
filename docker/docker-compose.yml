@@ -1,6 +1,8 @@
 services:
   library:
-    build: .
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
     image: flametv-library:latest
     container_name: flametv-library
     restart: unless-stopped
