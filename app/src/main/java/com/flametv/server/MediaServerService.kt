@@ -112,26 +112,22 @@ class MediaServerService : Service() {
 
         /**
          * Addresses to bind: loopback (this device's own installs) plus
-         * the Wi-Fi/LAN IPv4 address when it is a private (RFC1918,
-         * site-local) address. Never 0.0.0.0 and never a public/mobile
-         * address - the library must be reachable from the home LAN
-         * only, never from the internet or other networks.
+         * EVERY private (RFC1918, site-local) IPv4 address on any up
+         * interface - home Wi-Fi (wlan) and the Wi-Fi Direct group-owner
+         * interface (p2p, typically 192.168.49.1) alike. That is what
+         * lets a TV download FlameTV.apk over a SiFi session with no
+         * home Wi-Fi at all. Never 0.0.0.0 and never a public/mobile
+         * address - only trusted local radio links, never the internet.
          */
         fun pickBindAddresses(): List<InetAddress> {
             val result = mutableListOf(InetAddress.getLoopbackAddress())
             try {
-                val ifaces = NetworkInterface.getNetworkInterfaces().toList()
-                    .filter { it.isUp && !it.isLoopback }
-                // Prefer wlan*, then any other interface, but only ever
-                // accept site-local (private) IPv4 addresses.
-                val ordered = ifaces.filter { it.name.startsWith("wlan") } + ifaces
-                for (iface in ordered) {
-                    val addr = iface.inetAddresses.toList().firstOrNull {
-                        it is Inet4Address && it.isSiteLocalAddress
-                    }
-                    if (addr != null) {
-                        result.add(addr)
-                        break
+                for (iface in NetworkInterface.getNetworkInterfaces().toList()) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    for (addr in iface.inetAddresses.toList()) {
+                        if (addr is Inet4Address && addr.isSiteLocalAddress) {
+                            result.add(addr)
+                        }
                     }
                 }
             } catch (e: Exception) {

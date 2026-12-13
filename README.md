@@ -186,6 +186,12 @@ protected. Tap Install, open FlameTV, done: discovery, sync and future
 updates are automatic. The exact address for your phone also appears in
 **Server Setup → "Put FlameTV on a TV"**.
 
+No home Wi-Fi? During a **SiFi** (Wi-Fi Direct) session the phone is
+the group owner at `192.168.49.1`, so the same page is reachable at
+`http://192.168.49.1:8100/download` — the built-in server binds every
+private interface address (Wi-Fi and Wi-Fi Direct alike), never
+`0.0.0.0`.
+
 ## Project layout
 
 ```

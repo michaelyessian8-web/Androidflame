@@ -177,13 +177,18 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             color = TextSecondary, fontSize = 13.sp, lineHeight = 19.sp
         )
         val downloadIp = remember {
-            MediaServerService.pickBindAddresses()
-                .firstOrNull { !it.isLoopbackAddress }?.hostAddress ?: "127.0.0.1"
+            val addrs = MediaServerService.pickBindAddresses()
+                .filter { !it.isLoopbackAddress }
+            // Prefer the home Wi-Fi address for display; during a SiFi
+            // (Wi-Fi Direct) session use http://192.168.49.1:8100/download.
+            (addrs.firstOrNull { !it.hostAddress.startsWith("192.168.49.") }
+                ?: addrs.firstOrNull())?.hostAddress ?: "127.0.0.1"
         }
         Text(
             "Put FlameTV on a TV: open http://$downloadIp:8100/download in the " +
                 "TV's browser (or the Downloader app), tap Download FlameTV.apk, " +
-                "then Install. No password needed for the APK itself.",
+                "then Install. No password needed for the APK itself. During a " +
+                "SiFi session, http://192.168.49.1:8100/download works too.",
             color = TextSecondary, fontSize = 13.sp, lineHeight = 19.sp
         )
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
