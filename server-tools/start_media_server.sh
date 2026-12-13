@@ -13,19 +13,22 @@
 # crawler parses). Falls back to python3 -m http.server otherwise.
 LIB="/storage/emulated/0/FlameTV"
 PIDFILE="$HOME/media_server.pid"
+PID2="$HOME/media_server_p2p.pid"
 mkdir -p "$LIB"
+MAIN_RUNNING=""
 if [ -f "$PIDFILE" ]; then
     OLD=$(cat "$PIDFILE" 2>/dev/null)
     if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null; then
-        echo "media server already running (pid $OLD)"
-        exit 0
+        MAIN_RUNNING="$OLD"
     fi
 fi
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
-IP=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')
-# Prefer the home Wi-Fi address; skip the Wi-Fi Direct (SiFi, 192.168.49.x)
-# address unless it is the only one - the app's built-in server (:8100)
-# serves that link, this fallback serves the regular LAN.
+# Prefer a home-LAN 192.168.x.x address (never the Wi-Fi Direct/SiFi
+# 192.168.49.x one - a second instance below serves that link, and the
+# app's built-in server :8100 covers it too). wlan0's address is only a
+# fallback: it can be a VPN/CGNAT address (10.x) the TV cannot route to.
+IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^192\.168\.[0-9]+\.[0-9]+$' | grep -v '^192\.168\.49\.' | head -1)
+[ -n "$IP" ] || IP=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')
 [ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^192\.168\.49\.' | head -1)
 [ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
 BIND="${IP:-127.0.0.1}"
@@ -34,12 +37,33 @@ SRV_PY=""
 for cand in "$SCRIPT_DIR/serve_library.py" "$HOME/serve_library.py"; do
     if [ -f "$cand" ]; then SRV_PY="$cand"; break; fi
 done
-if [ -n "$SRV_PY" ]; then
-    nohup python3 "$SRV_PY" --port 8000 --bind "$BIND" --directory "$LIB" > "$HOME/media_server.log" 2>&1 &
-    KIND="serve_library.py"
+if [ -n "$MAIN_RUNNING" ]; then
+    echo "media server already running (pid $MAIN_RUNNING)"
 else
-    nohup python3 -m http.server 8000 --bind "$BIND" --directory "$LIB" > "$HOME/media_server.log" 2>&1 &
-    KIND="http.server fallback"
+    if [ -n "$SRV_PY" ]; then
+        nohup python3 "$SRV_PY" --port 8000 --bind "$BIND" --directory "$LIB" > "$HOME/media_server.log" 2>&1 &
+        KIND="serve_library.py"
+    else
+        nohup python3 -m http.server 8000 --bind "$BIND" --directory "$LIB" > "$HOME/media_server.log" 2>&1 &
+        KIND="http.server fallback"
+    fi
+    echo $! > "$PIDFILE"
+    echo "media server started (pid $!), serving $LIB on http://$BIND:8000 (home LAN only, $KIND)"
 fi
-echo $! > "$PIDFILE"
-echo "media server started (pid $!), serving $LIB on http://$BIND:8000 (home LAN only, $KIND)"
+# Second instance on the Wi-Fi Direct (SiFi) address when a group is up,
+# so a TV joined to the phone's SiFi group can sync/download with no
+# home Wi-Fi. Skipped when BIND already is that address (only addr up).
+P2P_IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^192\.168\.49\.[0-9]+$' | head -1)
+if [ -n "$P2P_IP" ] && [ "$P2P_IP" != "$BIND" ]; then
+    if [ -f "$PID2" ] && kill -0 "$(cat "$PID2" 2>/dev/null)" 2>/dev/null; then
+        echo "p2p media server already running (pid $(cat "$PID2"))"
+    else
+        if [ -n "$SRV_PY" ]; then
+            nohup python3 "$SRV_PY" --port 8000 --bind "$P2P_IP" --directory "$LIB" > "$HOME/media_server_p2p.log" 2>&1 &
+        else
+            nohup python3 -m http.server 8000 --bind "$P2P_IP" --directory "$LIB" > "$HOME/media_server_p2p.log" 2>&1 &
+        fi
+        echo $! > "$PID2"
+        echo "p2p media server started (pid $!), serving $LIB on http://$P2P_IP:8000 (SiFi link)"
+    fi
+fi
