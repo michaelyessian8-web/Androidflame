@@ -124,8 +124,10 @@ private fun FlameTvApp() {
     fun openDetails(item: MediaItemEntity) {
         navController.navigate("details/${item.id}") { launchSingleTop = true }
     }
-    fun play(item: MediaItemEntity) {
-        navController.navigate("player/${item.id}") { launchSingleTop = true }
+    fun play(item: MediaItemEntity, startFromBeginning: Boolean = false) {
+        navController.navigate("player/${item.id}?restart=$startFromBeginning") {
+            launchSingleTop = true
+        }
     }
 
     // Adaptive chrome: side rail on TV / large / landscape windows, bottom bar on
@@ -186,21 +188,29 @@ private fun FlameTvApp() {
                 arguments = listOf(navArgument("itemId") { type = NavType.IntType })
             ) { entry ->
                 val id = entry.arguments?.getInt("itemId") ?: 0
-                DetailsScreen(viewModel = viewModel, startItemId = id, onPlay = { play(it) })
+                DetailsScreen(viewModel = viewModel, startItemId = id, onPlay = { item, restart -> play(item, restart) })
             }
             composable(
-                route = "player/{itemId}",
-                arguments = listOf(navArgument("itemId") { type = NavType.IntType })
+                route = "player/{itemId}?restart={restart}",
+                arguments = listOf(
+                    navArgument("itemId") { type = NavType.IntType },
+                    navArgument("restart") {
+                        type = NavType.BoolType
+                        defaultValue = false
+                    }
+                )
             ) { entry ->
                 val id = entry.arguments?.getInt("itemId") ?: 0
+                val restart = entry.arguments?.getBoolean("restart") ?: false
                 PlayerScreen(
                     viewModel = viewModel,
                     itemId = id,
                     onExit = { navController.popBackStack() },
+                    startFromBeginning = restart,
                     onPlayNext = { nextId ->
                         navController.navigate("player/$nextId") {
                             launchSingleTop = true
-                            popUpTo("player/$id") { inclusive = true }
+                            popUpTo("player/{itemId}?restart={restart}") { inclusive = true }
                         }
                     }
                 )

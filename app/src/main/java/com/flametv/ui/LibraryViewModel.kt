@@ -529,6 +529,32 @@ fun nextEpisodeAfter(items: List<MediaItemEntity>, current: MediaItemEntity): Me
     return eps.getOrNull(idx + 1)
 }
 
+/**
+ * The episode a show's main Play button should target:
+ *  1. the most recently played episode still in progress (resume it
+ *     at its last known position), else
+ *  2. the first episode in season/episode order not yet finished
+ *     (so finishing S01E05 continues with S01E06, not a replay of
+ *     E05 from its closing seconds), else
+ *  3. the first episode (every episode finished - play again).
+ */
+fun continueEpisodeForShow(episodes: List<MediaItemEntity>): MediaItemEntity? {
+    if (episodes.isEmpty()) return null
+    val sorted = episodes.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
+    return sorted.filter { it.isInProgress }.maxByOrNull { it.lastPlayedAt }
+        ?: sorted.firstOrNull { !it.isFinished }
+        ?: sorted.first()
+}
+
+/** "mm:ss" under an hour, "h:mm:ss" above - for resume/remaining labels. */
+fun formatWatchTime(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L) / 1000L)
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+}
+
 /** Movies + one representative (first episode) per show - for TV Shows rail / search results. */
 fun groupedShows(items: List<MediaItemEntity>): List<MediaItemEntity> =
     items.filter { it.isTv }.groupBy { it.showKey }

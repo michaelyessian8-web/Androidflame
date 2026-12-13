@@ -48,6 +48,22 @@ data class MediaItemEntity(
     val progressFraction: Float
         get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
 
+    /**
+     * Treat as finished near the end (same 60s tail window the
+     * Continue Watching query uses) so such an item never resumes
+     * into its closing seconds and instantly ends.
+     */
+    val isFinished: Boolean
+        get() = positionMs > 30_000L && durationMs > 0 && positionMs >= durationMs - 60_000L
+
+    /** Partially watched and worth resuming at [resumePositionMs]. */
+    val isInProgress: Boolean
+        get() = positionMs > 30_000L && !isFinished
+
+    /** Where playback should start: last known place, or 0 when finished/unstarted. */
+    val resumePositionMs: Long
+        get() = if (isInProgress) positionMs else 0L
+
     /** Stable key used to group episodes under one parent TV show. */
     val showKey: String get() = tmdbId?.let { "tmdb:$it" } ?: "title:${title.lowercase()}"
 }

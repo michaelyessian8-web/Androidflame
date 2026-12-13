@@ -178,6 +178,11 @@ esac
 
 # --- 5. Transmission configuration --------------------------------------------
 step "5/8 Transmission settings (virtual folder, loopback RPC)"
+# Stop the daemon BEFORE writing settings: on shutdown Transmission
+# rewrites settings.json from memory, which would clobber this step.
+if [ "$NO_RESTART" != "1" ]; then
+    stop_pidfile "$TRANSMISSION_PIDFILE" "transmission-daemon"
+fi
 mkdir -p "$TRANSMISSION_CONFIG_DIR"
 SETTINGS="$TRANSMISSION_CONFIG_DIR/settings.json"
 python3 - "$SETTINGS" "$MEDIA_DIR" <<'PYEOF'
@@ -199,6 +204,45 @@ settings["incomplete-dir-enabled"] = True
 settings["rpc-bind-address"] = "127.0.0.1"   # loopback ONLY - never the LAN
 settings["rpc-enabled"] = True
 settings["rpc-port"] = 9091
+# --- Privacy: never let torrent peers see this device's real IP ----------
+# Torrent peers inevitably see the IP they connect to, so downloads must
+# leave through a VPN tunnel only. Resolution order:
+#   1. FLAMETV_VPN_BIND_IP env override (forced bind address)
+#   2. the IPv4 address of a tun* tunnel interface, when one is up
+#      (Android VpnService / WireGuard / OpenVPN app)
+# Binding a specific tunnel IP is fail-closed: if the VPN drops, the
+# daemon has no address to bind and downloads pause instead of leaking
+# the home IP. With no tunnel at all we warn loudly (peers WILL see the
+# real IP) but keep downloading. IPv6 is pinned to loopback whenever we
+# bind IPv4 to the tunnel, so a v6 path cannot leak around it either.
+import re, shutil, subprocess
+vpn_ip = os.environ.get("FLAMETV_VPN_BIND_IP", "").strip()
+bind_source = "env FLAMETV_VPN_BIND_IP" if vpn_ip else ""
+if not vpn_ip and shutil.which("ifconfig"):
+    # NOTE: bare `ifconfig` lists every interface here; `ifconfig tun0`
+    # prints only a permission warning in this sandbox and no addresses.
+    try:
+        out = subprocess.run(["ifconfig"], capture_output=True,
+                             text=True, timeout=5).stdout or ""
+    except Exception:
+        out = ""
+    for block in re.split(r"\n\s*\n", out):
+        head = block.strip().split(":", 1)[0].strip()
+        if head in ("tun0", "tun1", "wg0"):
+            m = re.search(r"inet\s+(\d{1,3}(?:\.\d{1,3}){3})", block)
+            if m and not m.group(1).startswith("127."):
+                vpn_ip, bind_source = m.group(1), head
+                break
+if vpn_ip:
+    settings["bind-address-ipv4"] = vpn_ip
+    settings["bind-address-ipv6"] = "::1"
+    print(f"privacy: torrent traffic bound to VPN tunnel IP {vpn_ip} ({bind_source}) - "
+          "peers see the VPN exit IP, never this device's real IP; fail-closed if VPN drops")
+else:
+    print("WARNING privacy: no VPN tunnel found - torrent peers WILL see this "
+          "device's real IP. Install/enable a VPN app (WireGuard/OpenVPN) or "
+          "set FLAMETV_VPN_BIND_IP to bind downloads to a tunnel.")
+settings["lpd-enabled"] = False   # no LAN peer-discovery broadcasts advertising this device
 if not settings.get("rpc-username"):
     settings["rpc-authentication-required"] = False
 os.makedirs(os.path.dirname(path), exist_ok=True)

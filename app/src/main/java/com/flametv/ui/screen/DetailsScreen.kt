@@ -41,7 +41,9 @@ import androidx.compose.foundation.lazy.items
 import coil.compose.AsyncImage
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
+import com.flametv.ui.continueEpisodeForShow
 import com.flametv.ui.episodesForShow
+import com.flametv.ui.formatWatchTime
 import com.flametv.ui.isCompactWidth
 import com.flametv.ui.pagePadding
 import com.flametv.ui.tvActivate
@@ -55,7 +57,8 @@ import com.flametv.ui.theme.TextSecondary
 fun DetailsScreen(
     viewModel: LibraryViewModel,
     startItemId: Int,
-    onPlay: (MediaItemEntity) -> Unit
+    /** (item, startFromBeginning) - false resumes an in-progress item at its last position. */
+    onPlay: (MediaItemEntity, Boolean) -> Unit
 ) {
     val all by viewModel.allItems.collectAsState()
     val start = all.firstOrNull { it.id == startItemId } ?: all.firstOrNull()
@@ -67,14 +70,14 @@ fun DetailsScreen(
     }
 
     if (!start.isTv) {
-        MovieDetails(item = start, onPlay = { onPlay(start) })
+        MovieDetails(item = start, onPlay = { restart -> onPlay(start, restart) })
     } else {
         TvShowDetails(viewModel = viewModel, start = start, onPlay = onPlay)
     }
 }
 
 @Composable
-private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
+private fun MovieDetails(item: MediaItemEntity, onPlay: (Boolean) -> Unit) {
     val pagePad = pagePadding()
     val overviewEndPad = if (isCompactWidth()) pagePad else 200.dp
     val textFraction = if (isCompactWidth()) 0.95f else 0.65f
@@ -98,15 +101,35 @@ private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
                     if (item.rating > 0f) append("★ %.1f".format(item.rating))
                 }
                 if (meta.isNotBlank()) Text(meta, color = TextSecondary, fontSize = 15.sp, modifier = Modifier.padding(top = 8.dp))
-                Button(
-                    onClick = onPlay, shape = RoundedCornerShape(6),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                    modifier = Modifier.padding(top = 18.dp).height(48.dp).tvActivate(onPlay)
+                Row(
+                    Modifier.padding(top = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        if (item.positionMs > 30_000) "▶  Resume" else "▶  Play",
-                        fontSize = 17.sp, fontWeight = FontWeight.Bold
-                    )
+                    Button(
+                        onClick = { onPlay(false) }, shape = RoundedCornerShape(6),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                        modifier = Modifier.height(48.dp).tvActivate { onPlay(false) }
+                    ) {
+                        Text(
+                            when {
+                                item.isInProgress && item.durationMs > 0 ->
+                                    "▶  Resume · ${formatWatchTime(item.durationMs - item.positionMs)} left"
+                                item.isInProgress -> "▶  Resume · ${formatWatchTime(item.positionMs)}"
+                                else -> "▶  Play"
+                            },
+                            fontSize = 17.sp, fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (item.isInProgress || item.isFinished) {
+                        Button(
+                            onClick = { onPlay(true) }, shape = RoundedCornerShape(6),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF6D6D6E).copy(alpha = 0.7f),
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier.height(48.dp).tvActivate { onPlay(true) }
+                        ) { Text("↺  Restart", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+                    }
                 }
             }
         }
@@ -122,7 +145,7 @@ private fun MovieDetails(item: MediaItemEntity, onPlay: () -> Unit) {
 private fun TvShowDetails(
     viewModel: LibraryViewModel,
     start: MediaItemEntity,
-    onPlay: (MediaItemEntity) -> Unit
+    onPlay: (MediaItemEntity, Boolean) -> Unit
 ) {
     val all by viewModel.allItems.collectAsState()
     val episodes = remember(all, start.showKey) { episodesForShow(all, start) }
@@ -130,7 +153,11 @@ private fun TvShowDetails(
     var selectedSeason by remember(start.id) { mutableIntStateOf(start.season ?: seasons.firstOrNull() ?: 1) }
     if (selectedSeason !in seasons && seasons.isNotEmpty()) selectedSeason = seasons.first()
     val seasonEpisodes = episodes.filter { (it.season ?: 1) == selectedSeason }
-    val lastWatched = episodes.filter { it.positionMs > 30_000 }.maxByOrNull { it.lastPlayedAt } ?: start
+    // Main button target: resume the in-progress episode, else the next
+    // unfinished one, else episode 1 (replay). Never a finished episode
+    // resumed into its closing seconds.
+    val continueTarget = remember(episodes) { continueEpisodeForShow(episodes) } ?: start
+    val resumeEpisode = episodes.filter { it.isInProgress }.maxByOrNull { it.lastPlayedAt }
     val pagePad = pagePadding()
     val textFraction = if (isCompactWidth()) 0.95f else 0.65f
 
@@ -163,12 +190,43 @@ private fun TvShowDetails(
                         start.overview, color = Color(0xFFE5E5E5), fontSize = 15.sp, maxLines = 3,
                         overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp)
                     )
-                    Button(
-                        onClick = { onPlay(lastWatched) }, shape = RoundedCornerShape(6),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                        modifier = Modifier.padding(top = 16.dp).height(48.dp)
-                            .tvActivate { onPlay(lastWatched) }
-                    ) { Text("▶  Play", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+                    Row(
+                        Modifier.padding(top = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Button(
+                            onClick = { onPlay(continueTarget, false) }, shape = RoundedCornerShape(6),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                            modifier = Modifier.height(48.dp)
+                                .tvActivate { onPlay(continueTarget, false) }
+                        ) {
+                            Text(
+                                when {
+                                    resumeEpisode != null && resumeEpisode.id == continueTarget.id &&
+                                        resumeEpisode.durationMs > 0 ->
+                                        "▶  Resume S${continueTarget.season ?: 0}E${continueTarget.episode ?: 0}" +
+                                            " · ${formatWatchTime(resumeEpisode.durationMs - resumeEpisode.positionMs)} left"
+                                    resumeEpisode != null && resumeEpisode.id == continueTarget.id ->
+                                        "▶  Resume S${continueTarget.season ?: 0}E${continueTarget.episode ?: 0}" +
+                                            " · ${formatWatchTime(resumeEpisode.positionMs)}"
+                                    episodes.all { it.isFinished } -> "▶  Play Again"
+                                    else -> "▶  Play S${continueTarget.season ?: 0}E${continueTarget.episode ?: 0}"
+                                },
+                                fontSize = 17.sp, fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (continueTarget.isInProgress || continueTarget.isFinished) {
+                            Button(
+                                onClick = { onPlay(continueTarget, true) }, shape = RoundedCornerShape(6),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF6D6D6E).copy(alpha = 0.7f),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.height(48.dp)
+                                    .tvActivate { onPlay(continueTarget, true) }
+                            ) { Text("↺  Restart", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
+                        }
+                    }
                 }
             }
         }
@@ -195,7 +253,7 @@ private fun TvShowDetails(
         }
 
         items(seasonEpisodes, key = { "ep-${it.id}" }) { ep ->
-            EpisodeRow(episode = ep, onPlay = { onPlay(ep) })
+            EpisodeRow(episode = ep, onPlay = { onPlay(ep, false) })
         }
     }
 }
@@ -258,6 +316,23 @@ private fun EpisodeRow(episode: MediaItemEntity, onPlay: () -> Unit) {
                 color = TextSecondary, fontSize = 14.sp, maxLines = 2,
                 overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp)
             )
+            when {
+                episode.isInProgress && episode.durationMs > 0 -> Text(
+                    "Resume · ${formatWatchTime(episode.durationMs - episode.positionMs)} left",
+                    color = FlameRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                episode.isInProgress -> Text(
+                    "Resume · ${formatWatchTime(episode.positionMs)} in",
+                    color = FlameRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                episode.isFinished -> Text(
+                    "Watched · tap to play again from the start",
+                    color = TextSecondary, fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
         }
         if (focused) {
             Text("▶  Play", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold,

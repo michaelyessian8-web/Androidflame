@@ -78,7 +78,9 @@ fun PlayerScreen(
     viewModel: LibraryViewModel,
     itemId: Int,
     onExit: () -> Unit,
-    onPlayNext: (Int) -> Unit
+    onPlayNext: (Int) -> Unit,
+    /** True = ignore saved position and start at 0 (Details "Restart"). */
+    startFromBeginning: Boolean = false
 ) {
     val context = LocalContext.current
     val all by viewModel.allItems.collectAsState()
@@ -95,6 +97,13 @@ fun PlayerScreen(
     val nextEpisode = remember(all, item) { nextEpisodeAfter(all, item) }
     var showNext by remember(item.id) { mutableStateOf(false) }
     var hint by remember { mutableStateOf("") }
+    var playbackError by remember(item.id, startFromBeginning) { mutableStateOf("") }
+    // Last known position to resume from, captured once for this playback
+    // session. Finished items report 0 (see MediaItemEntity.resumePositionMs),
+    // as does an explicit Restart. Later progress saves must not move it.
+    val initialResumeMs = remember(item.id, item.url, startFromBeginning) {
+        if (startFromBeginning) 0L else item.resumePositionMs
+    }
     val containerFocus = remember { FocusRequester() }
     val nextFocus = remember { FocusRequester() }
     var audioChoice by remember(item.id) { mutableIntStateOf(-1) }
@@ -173,7 +182,7 @@ fun PlayerScreen(
         showLevel("Brightness", b)
     }
 
-    val player = remember(item.id, item.url, settings.username) {
+    val player = remember(item.id, item.url, settings.username, startFromBeginning) {
         val httpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
@@ -234,14 +243,32 @@ fun PlayerScreen(
                 setMediaItem(mediaBuilder.build())
                 prepare()
                 playWhenReady = true
-                if (item.positionMs > 30_000) seekTo(item.positionMs)
+                // No seek here: seeking before STATE_READY can be dropped
+                // by the player. The resume seek happens once, on READY,
+                // in the listener below.
             }
     }
 
-    DisposableEffect(player) {
+    DisposableEffect(player, initialResumeMs) {
+        var resumeSeekDone = false
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) {
+                    playbackError = ""
+                    if (!resumeSeekDone && initialResumeMs > 0) {
+                        resumeSeekDone = true
+                        // Guard against a stale saved position past the
+                        // (possibly re-downloaded) file's real duration.
+                        if (player.duration <= 0 || initialResumeMs < player.duration) {
+                            player.seekTo(initialResumeMs)
+                        }
+                    }
+                }
                 if (state == Player.STATE_ENDED && nextEpisode != null) showNext = true
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                playbackError = error.message ?: "Playback error (code ${error.errorCode})"
             }
         }
         player.addListener(listener)
@@ -392,6 +419,47 @@ fun PlayerScreen(
             }
             LaunchedEffect(gestureLabel, gestureFraction) {
                 kotlinx.coroutines.delay(1_500); gestureFraction = -1f
+            }
+        }
+
+        if (playbackError.isNotBlank()) {
+            Column(
+                Modifier.align(Alignment.Center).padding(24.dp)
+                    .background(Color.Black.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    "Playback failed", color = Color.White, fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    playbackError, color = Color(0xFFB3B3B3), fontSize = 14.sp,
+                    modifier = Modifier.padding(top = 10.dp)
+                )
+                Text(
+                    "Check that the phone library server is running, then retry.",
+                    color = Color(0xFFB3B3B3), fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+                Button(
+                    onClick = {
+                        playbackError = ""
+                        runCatching {
+                            player.seekToDefaultPosition()
+                            player.prepare()
+                        }
+                    },
+                    shape = RoundedCornerShape(8),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
+                    modifier = Modifier.padding(top = 16.dp).tvActivate {
+                        playbackError = ""
+                        runCatching {
+                            player.seekToDefaultPosition()
+                            player.prepare()
+                        }
+                    }
+                ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
             }
         }
 
