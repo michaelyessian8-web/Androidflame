@@ -18,7 +18,8 @@ data class ServerSettings(
 
 /** Persists server URL/credentials + TMDB key in DataStore Preferences (tiny, no video data). */
 class PreferencesRepository(context: Context) {
-    private val store = context.applicationContext.dataStore
+    private val appContext = context.applicationContext
+    private val store = appContext.dataStore
 
     companion object {
         private val SERVER_URL = stringPreferencesKey("server_url")
@@ -36,12 +37,25 @@ class PreferencesRepository(context: Context) {
         )
     }
 
-    suspend fun save(settings: ServerSettings) {
+    /**
+     * Saves settings. When [mirrorForHosting] is true (user-entered in
+     * Server Setup), the username/password are also mirrored into the
+     * private SharedPreferences the built-in media server reads - that is
+     * what protects THIS device's server on port 8100. Auto-discovered
+     * credentials (another device's token) must pass false: they are for
+     * connecting to that device, not for hosting on this one.
+     */
+    suspend fun save(settings: ServerSettings, mirrorForHosting: Boolean = true) {
         store.edit { p ->
             p[SERVER_URL] = settings.serverUrl.trim()
             p[USERNAME] = settings.username.trim()
             p[PASSWORD] = settings.password
             p[TMDB_KEY] = settings.tmdbApiKey.trim()
+        }
+        if (mirrorForHosting) {
+            com.flametv.server.ServerAuth.mirrorExplicitCredentials(
+                appContext, settings.username, settings.password
+            )
         }
     }
 }

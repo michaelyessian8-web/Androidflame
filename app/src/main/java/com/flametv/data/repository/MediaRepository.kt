@@ -2,8 +2,10 @@ package com.flametv.data.repository
 
 import com.flametv.data.database.MediaItemDao
 import com.flametv.data.database.MediaItemEntity
+import com.flametv.data.network.PrivateHosts
 import com.flametv.data.network.TmdbClient
 import com.flametv.data.network.VirtualFolderCrawler
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.flametv.data.parser.TorrentFilenameParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -53,6 +55,15 @@ class MediaRepository(private val dao: MediaItemDao) {
         onProgress: (String) -> Unit = {}
     ): Int = withContext(Dispatchers.IO) {
         require(serverUrl.isNotBlank()) { "Enter your server URL first (e.g. http://192.168.1.20:8000)" }
+        val parsedUrl = serverUrl.trim().toHttpUrlOrNull()
+        require(parsedUrl != null) { "Invalid server URL: $serverUrl" }
+        // Refuse plaintext HTTP to the internet: credentials (and the
+        // stream itself) would travel unencrypted. http:// is for
+        // home-LAN addresses only; anything public must use https://.
+        require(parsedUrl.isHttps || PrivateHosts.isPrivateOrLoopback(parsedUrl.host)) {
+            "Refusing insecure http:// to a non-LAN address ($serverUrl). " +
+                "Use https:// for internet servers, or a 192.168.x.x address for your home server."
+        }
         onProgress("Scanning virtual folder…")
         val discovered = VirtualFolderCrawler(username, password).crawl(serverUrl)
         onProgress("Found ${discovered.size} video file(s). Indexing…")

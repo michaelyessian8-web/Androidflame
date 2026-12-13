@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  TLS trust: system roots ONLY. A user-installed CA (the classic way a
+  hostile app/profile MITMs traffic) is not trusted for TMDB, GitHub
+  update downloads, or anything else.
+
+  Cleartext: permitted because the core feature is streaming from a
+  plain-HTTP server on the home LAN (python/miniserve/rclone on the
+  user's own machine), and Android cannot express "private ranges
+  only". The app compensates in code: credentials are only ever sent
+  over HTTPS or to private/LAN/loopback hosts, and plain-HTTP server
+  URLs pointing at public addresses are refused outright
+  (see PrivateHosts + MediaRepository).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

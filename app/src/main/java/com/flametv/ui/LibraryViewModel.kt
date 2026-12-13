@@ -9,6 +9,7 @@ import com.flametv.data.repository.MediaRepository
 import com.flametv.data.repository.PreferencesRepository
 import com.flametv.data.repository.ServerSettings
 import com.flametv.server.MediaServerService
+import com.flametv.server.ServerAuth
 import com.flametv.server.ServiceDiscovery
 import com.flametv.update.ReleaseInfo
 import com.flametv.update.UpdateChecker
@@ -62,15 +63,23 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private var lastUpdateCheckAt = 0L
 
     fun saveSettings(settings: ServerSettings) {
-        viewModelScope.launch { preferences.save(settings) }
+        viewModelScope.launch {
+            preferences.save(settings)
+            // Restart the built-in server so a just-changed server
+            // password (or clearing it) takes effect immediately,
+            // including what its mDNS advertisement exposes.
+            val app = getApplication<Application>()
+            MediaServerService.stop(app)
+            MediaServerService.start(app)
+        }
     }
 
-    fun syncVirtualFolder(settings: ServerSettings) {
+    fun syncVirtualFolder(settings: ServerSettings, mirrorForHosting: Boolean = true) {
         if (_isSyncing.value) return
         viewModelScope.launch {
             _isSyncing.value = true
             try {
-                preferences.save(settings)
+                preferences.save(settings, mirrorForHosting = mirrorForHosting)
                 val count = repository.syncVirtualFolder(
                     serverUrl = settings.serverUrl,
                     username = settings.username,
@@ -100,16 +109,47 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val saved = preferences.settings.first()
             checkForUpdates()
-            if (saved.serverUrl.isBlank()) {
+            // Discover when we have no URL yet, or no credentials yet
+            // (installs from before server auth existed have a URL but
+            // no token - discovery supplies it without user typing).
+            val needsDiscovery = saved.serverUrl.isBlank() || saved.username.isBlank()
+            if (needsDiscovery) {
                 val found = ServiceDiscovery.discover(getApplication())
-                val url = found ?: "http://127.0.0.1:${MediaServerService.PORT}"
-                _syncStatus.value = "Auto-discovered FlameTV server at $url"
-                val withUrl = saved.copy(serverUrl = url)
-                preferences.save(withUrl)
-                syncVirtualFolder(withUrl)
-            } else {
-                syncVirtualFolder(saved)
+                if (found != null) {
+                    // Token from mDNS TXT when the host uses one; when
+                    // it doesn't (explicit host password) keep whatever
+                    // credentials the user saved - they may need to add
+                    // the host password in Server Setup > Advanced.
+                    val withServer = if (found.password.isNotBlank()) {
+                        saved.copy(
+                            serverUrl = found.url,
+                            username = found.username,
+                            password = found.password
+                        )
+                    } else {
+                        saved.copy(serverUrl = found.url)
+                    }
+                    _syncStatus.value = "Auto-discovered FlameTV server at ${found.url}"
+                    syncVirtualFolder(withServer, mirrorForHosting = false)
+                    return@launch
+                }
+                if (saved.serverUrl.isBlank()) {
+                    // No other server answered: use this device's own
+                    // built-in server over loopback, with its own
+                    // credentials (auto-token or explicit password).
+                    val own = ServerAuth.credentials(getApplication())
+                    val withOwn = saved.copy(
+                        serverUrl = "http://127.0.0.1:${MediaServerService.PORT}",
+                        username = own.first,
+                        password = own.second
+                    )
+                    syncVirtualFolder(withOwn, mirrorForHosting = false)
+                    return@launch
+                }
+                // Saved URL but discovery found nothing (e.g. the
+                // Termux fallback server on port 8000): sync as saved.
             }
+            syncVirtualFolder(saved, mirrorForHosting = false)
         }
     }
 

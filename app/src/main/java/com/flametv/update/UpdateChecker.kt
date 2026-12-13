@@ -6,16 +6,21 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 data class ReleaseInfo(
     val tagName: String,
     val apkUrl: String,
-    val apkName: String
+    val apkName: String,
+    /** SHA-256 hex digest from the release asset, when GitHub provides one. */
+    val sha256: String? = null
 )
 
 /**
@@ -31,10 +36,34 @@ object UpdateChecker {
     private const val REPO = "michaelyessian8-web/flametv"
     private const val LATEST_RELEASE_URL = "https://api.github.com/repos/$REPO/releases/latest"
 
+    /** Update downloads may only ever come from GitHub over HTTPS. */
+    private val ALLOWED_HOSTS = setOf(
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+    private const val MAX_APK_BYTES = 300L * 1024 * 1024
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        // Network interceptor sees every redirect hop too: refuse any
+        // hop that is not HTTPS to an allowed GitHub host, so a hostile
+        // or compromised redirect can never steer the APK download.
+        .addNetworkInterceptor { chain ->
+            val url = chain.request().url
+            if (!url.isHttps || url.host !in ALLOWED_HOSTS) {
+                throw IOException("Refusing update download from ${url.scheme}://${url.host}")
+            }
+            chain.proceed(chain.request())
+        }
         .build()
+
+    private fun isAllowedUpdateUrl(raw: String): Boolean {
+        val url = raw.toHttpUrlOrNull() ?: return false
+        return url.isHttps && url.host in ALLOWED_HOSTS
+    }
 
     /** Latest release with an .apk asset, or null when none/unreachable. Call from IO. */
     fun fetchLatest(): ReleaseInfo? {
@@ -54,10 +83,14 @@ object UpdateChecker {
         val assets = json.optJSONArray("assets") ?: return null
         for (i in 0 until assets.length()) {
             val asset = assets.optJSONObject(i) ?: continue
-            val name = asset.optString("name")
+            // Basename only: a crafted asset name must never become a path.
+            val name = File(asset.optString("name")).name
             val url = asset.optString("browser_download_url")
-            if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) {
-                return ReleaseInfo(tagName = tag, apkUrl = url, apkName = name)
+            if (name.endsWith(".apk", ignoreCase = true) && isAllowedUpdateUrl(url)) {
+                // GitHub publishes "sha256:<hex>" digests for release assets.
+                val digest = asset.optString("digest").substringAfter(':', "").lowercase()
+                val sha256 = digest.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+                return ReleaseInfo(tagName = tag, apkUrl = url, apkName = name, sha256 = sha256)
             }
         }
         return null
@@ -96,36 +129,84 @@ object UpdateChecker {
         }
     }
 
-    /** Downloads the release APK into cache/updates. Call from IO. */
-    fun downloadApk(context: Context, release: ReleaseInfo, onProgress: (Float) -> Unit): File {
-        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val outFile = File(dir, release.apkName.ifBlank { "FlameTV-${release.tagName}.apk" })
-        if (outFile.exists() && outFile.length() > 0) {
-            onProgress(1f)
-            return outFile
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                digest.update(buf, 0, read)
+            }
         }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Downloads the release APK into cache/updates. Call from IO.
+     * Downloads to a .part file, verifies size and (when the release
+     * published one) SHA-256, then atomically renames into place - a
+     * tampered, truncated or poisoned-cache APK is never installed.
+     * A cached file is only reused when it matches the expected digest.
+     */
+    fun downloadApk(context: Context, release: ReleaseInfo, onProgress: (Float) -> Unit): File {
+        require(isAllowedUpdateUrl(release.apkUrl)) { "Refusing update from untrusted URL" }
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val safeName = File(release.apkName).name
+            .takeIf { it.endsWith(".apk", ignoreCase = true) }
+            ?: "FlameTV-${release.tagName}.apk"
+        val outFile = File(dir, safeName)
+        if (outFile.exists() && outFile.length() > 0) {
+            val expected = release.sha256
+            if (expected == null || sha256Hex(outFile).equals(expected, ignoreCase = true)) {
+                onProgress(1f)
+                return outFile
+            }
+            outFile.delete() // cached copy does not match the release: refetch
+        }
+        val tmpFile = File(dir, "$safeName.part")
+        if (tmpFile.exists()) tmpFile.delete()
+        val digest = MessageDigest.getInstance("SHA-256")
         val req = Request.Builder()
             .url(release.apkUrl)
             .header("User-Agent", "FlameTV-Updater")
             .build()
-        client.newCall(req).execute().use { resp ->
-            check(resp.isSuccessful) { "Download failed: HTTP ${resp.code}" }
-            val body = resp.body ?: error("Empty response")
-            val total = body.contentLength().takeIf { it > 0 } ?: -1L
-            var copied = 0L
-            body.byteStream().use { input ->
-                outFile.outputStream().use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read < 0) break
-                        output.write(buf, 0, read)
-                        copied += read
-                        if (total > 0) onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+        try {
+            client.newCall(req).execute().use { resp ->
+                check(resp.isSuccessful) { "Download failed: HTTP ${resp.code}" }
+                val body = resp.body ?: error("Empty response")
+                val total = body.contentLength().takeIf { it > 0 } ?: -1L
+                check(total <= MAX_APK_BYTES) { "Update too large, refusing" }
+                var copied = 0L
+                body.byteStream().use { input ->
+                    tmpFile.outputStream().use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            output.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                            copied += read
+                            check(copied <= MAX_APK_BYTES) { "Update too large, refusing" }
+                            if (total > 0) onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+                        }
                     }
                 }
             }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            val expected = release.sha256
+            check(expected == null || actual.equals(expected, ignoreCase = true)) {
+                "Update checksum mismatch - refusing to install"
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } catch (e: Exception) {
+            tmpFile.delete()
+            throw e
         }
+        onProgress(1f)
         return outFile
     }
 

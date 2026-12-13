@@ -93,14 +93,22 @@ fun PlayerScreen(
             .apply {
                 if (settings.username.isNotBlank()) {
                     addInterceptor(Interceptor { chain ->
-                        chain.proceed(
-                            chain.request().newBuilder()
-                                .header(
-                                    "Authorization",
-                                    Credentials.basic(settings.username, settings.password)
-                                )
-                                .build()
-                        )
+                        val request = chain.request()
+                        // Only attach credentials over HTTPS or to a
+                        // private/LAN host - never in plaintext to the
+                        // public internet (also covers redirects).
+                        if (com.flametv.data.network.PrivateHosts.credentialsAllowed(request.url)) {
+                            chain.proceed(
+                                request.newBuilder()
+                                    .header(
+                                        "Authorization",
+                                        Credentials.basic(settings.username, settings.password)
+                                    )
+                                    .build()
+                            )
+                        } else {
+                            chain.proceed(request)
+                        }
                     })
                 }
             }

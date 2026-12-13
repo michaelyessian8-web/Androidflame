@@ -52,7 +52,10 @@ class MediaServerService : Service() {
         }
 
         val root = pickRoot()
-        server = EmbeddedHttpServer(root, PORT, pickLanAddress()).also { it.start() }
+        server = EmbeddedHttpServer(
+            root, PORT, pickBindAddresses(),
+            credentialsProvider = { ServerAuth.credentials(applicationContext) }
+        ).also { it.start() }
         if (hasVideos(root)) {
             advertise()
         }
@@ -80,6 +83,14 @@ class MediaServerService : Service() {
                 serviceName = SERVICE_NAME
                 serviceType = SERVICE_TYPE
                 port = PORT
+                // Zero-setup pairing: FlameTV clients on this Wi-Fi read
+                // the auto-token from TXT and use it as their server
+                // password automatically. Never advertised when the user
+                // set an explicit password (then no secret leaves the
+                // device and clients must enter it manually).
+                if (ServerAuth.usesAutoToken(applicationContext)) {
+                    setAttribute(ServerAuth.TXT_TOKEN_KEY, ServerAuth.autoToken(applicationContext))
+                }
             }
             val listener = object : NsdManager.RegistrationListener {
                 override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
@@ -100,25 +111,33 @@ class MediaServerService : Service() {
         const val SERVICE_NAME = "FlameTV"
 
         /**
-         * The device's Wi-Fi/LAN IPv4 address (preferred), loopback as
-         * fallback. Binding only here keeps the library off every other
-         * interface (e.g. mobile data / hotspot WAN side) - the home LAN
-         * is the only place it is ever reachable, never the internet.
+         * Addresses to bind: loopback (this device's own installs) plus
+         * the Wi-Fi/LAN IPv4 address when it is a private (RFC1918,
+         * site-local) address. Never 0.0.0.0 and never a public/mobile
+         * address - the library must be reachable from the home LAN
+         * only, never from the internet or other networks.
          */
-        fun pickLanAddress(): InetAddress {
+        fun pickBindAddresses(): List<InetAddress> {
+            val result = mutableListOf(InetAddress.getLoopbackAddress())
             try {
                 val ifaces = NetworkInterface.getNetworkInterfaces().toList()
                     .filter { it.isUp && !it.isLoopback }
-                val preferred = ifaces.firstOrNull { it.name.startsWith("wlan") }
-                    ?: ifaces.firstOrNull()
-                val addr = preferred?.inetAddresses?.toList()?.firstOrNull {
-                    it is Inet4Address && !it.isLoopbackAddress
+                // Prefer wlan*, then any other interface, but only ever
+                // accept site-local (private) IPv4 addresses.
+                val ordered = ifaces.filter { it.name.startsWith("wlan") } + ifaces
+                for (iface in ordered) {
+                    val addr = iface.inetAddresses.toList().firstOrNull {
+                        it is Inet4Address && it.isSiteLocalAddress
+                    }
+                    if (addr != null) {
+                        result.add(addr)
+                        break
+                    }
                 }
-                if (addr != null) return addr
             } catch (e: Exception) {
-                // fall through to loopback
+                // loopback only
             }
-            return InetAddress.getLoopbackAddress()
+            return result.distinct()
         }
 
         fun pickRoot(): File {

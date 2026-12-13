@@ -166,6 +166,16 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
                 "when the app opens and after reboot - start/stop it here anytime.",
             color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp
         )
+        Text(
+            "Security: the server is reachable only on your home Wi-Fi/LAN " +
+                "(never the internet - do not port-forward port 8100). It is " +
+                "password-protected: other FlameTV installs get a token " +
+                "automatically via Wi-Fi discovery. For stronger protection, " +
+                "set a Username/Password under Advanced below - that password " +
+                "then protects THIS device's server too (enter the same one " +
+                "on each TV), and restart the built-in server to apply it.",
+            color = TextSecondary, fontSize = 13.sp, lineHeight = 19.sp
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Button(
                 onClick = {

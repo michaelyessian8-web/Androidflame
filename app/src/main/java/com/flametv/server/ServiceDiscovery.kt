@@ -7,19 +7,27 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+/** A discovered server: base URL plus credentials from its mDNS TXT token, if any. */
+data class DiscoveredServer(
+    val url: String,
+    val username: String = "",
+    val password: String = ""
+)
+
 /**
  * Finds a FlameTV media server on the local Wi-Fi via mDNS (_flametv._tcp.),
  * as advertised by MediaServerService running on another device (e.g. the
  * phone hosting the library). Blocks up to [timeoutMs]; call from a
- * background dispatcher. Returns a base URL like http://192.168.1.20:8100
- * or null when nothing answered in time.
+ * background dispatcher. Returns the server (URL like http://192.168.1.20:8100
+ * and, when the host uses its auto-token, the credentials to stream from
+ * it) or null when nothing answered in time.
  */
 object ServiceDiscovery {
 
-    fun discover(context: Context, timeoutMs: Long = 6000): String? {
+    fun discover(context: Context, timeoutMs: Long = 6000): DiscoveredServer? {
         val manager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return null
         val latch = CountDownLatch(1)
-        val resultRef = AtomicReference<String?>(null)
+        val resultRef = AtomicReference<DiscoveredServer?>(null)
 
         val resolveListener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
@@ -32,7 +40,21 @@ object ServiceDiscovery {
                     val host = serviceInfo.host?.hostAddress
                     if (!host.isNullOrBlank() && serviceInfo.port > 0) {
                         val h = if (host.contains(':')) "[$host]" else host
-                        resultRef.set("http://$h:${serviceInfo.port}")
+                        // Auto-token from the TXT record (absent when the
+                        // host set an explicit password on purpose).
+                        @Suppress("DEPRECATION")
+                        val attrs = serviceInfo.attributes
+                        val token = attrs?.entries
+                            ?.firstOrNull { it.key.equals(ServerAuth.TXT_TOKEN_KEY, ignoreCase = true) }
+                            ?.let { String(it.value, Charsets.UTF_8) }
+                            .orEmpty()
+                        resultRef.set(
+                            DiscoveredServer(
+                                url = "http://$h:${serviceInfo.port}",
+                                username = if (token.isNotBlank()) ServerAuth.TOKEN_USER else "",
+                                password = token
+                            )
+                        )
                     }
                 } catch (e: Exception) {
                     // resolved with unusable address; treat as not found

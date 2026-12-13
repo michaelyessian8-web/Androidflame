@@ -73,7 +73,10 @@ class VirtualFolderCrawler(
     private fun fetchLinks(url: String): List<String> {
         return try {
             val builder = Request.Builder().url(url).header("Accept", "text/html,application/xml,text/xml,*/*")
-            if (username.isNotBlank()) {
+            // Never send the server password in plaintext to a public
+            // host (redirects included): HTTPS or private/LAN only.
+            val targetUrl = url.toHttpUrlOrNull()
+            if (username.isNotBlank() && targetUrl != null && PrivateHosts.credentialsAllowed(targetUrl)) {
                 builder.header("Authorization", Credentials.basic(username, password))
             }
             client.newCall(builder.build()).execute().use { resp ->

@@ -1,15 +1,18 @@
 package com.flametv.server
 
-import java.io.BufferedInputStream
+import android.util.Base64
 import java.io.BufferedOutputStream
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.io.RandomAccessFile
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.Semaphore
 import kotlin.concurrent.thread
 
 /**
@@ -17,32 +20,52 @@ import kotlin.concurrent.thread
  * relative-href format as `python3 -m http.server` (which VirtualFolderCrawler
  * already understands) plus single-Range file serving so Media3 can stream and
  * seek. Thread-per-connection; only ever serves files under [root].
+ *
+ * Hardening: binds only the given addresses (loopback + home-LAN, never
+ * 0.0.0.0), caps concurrent connections and header size, serves GET/HEAD
+ * only, requires HTTP Basic auth when [credentialsProvider] returns
+ * credentials (constant-time compare), and canonicalises every path so
+ * nothing outside [root] - including same-prefix siblings such as
+ * "FlameTV-secret" next to a "FlameTV" root - is ever reachable.
  */
 class EmbeddedHttpServer(
     private val root: File,
     private val port: Int,
-    private val bindAddress: java.net.InetAddress? = null
+    private val bindAddresses: List<InetAddress> = emptyList(),
+    private val credentialsProvider: (() -> Pair<String, String>?)? = null
 ) {
 
     @Volatile
     private var running = false
-    private var serverSocket: ServerSocket? = null
+    private var serverSockets: List<ServerSocket> = emptyList()
+    private val permits = Semaphore(MAX_CONNECTIONS)
 
     fun start() {
         if (running) return
         running = true
         thread(name = "flametv-http") {
             try {
-                // Bind to the LAN/Wi-Fi address only (never 0.0.0.0): the
-                // library must not be reachable from outside the home network.
-                val ss = if (bindAddress != null) ServerSocket(port, 50, bindAddress) else ServerSocket(port)
-                serverSocket = ss
-                while (running) {
-                    try {
-                        val client = ss.accept()
-                        thread { handle(client) }
-                    } catch (e: Exception) {
-                        if (running) throw e
+                // Bind to the LAN/Wi-Fi + loopback addresses only (never
+                // 0.0.0.0): the library must not be reachable from outside
+                // the home network. Empty list falls back to loopback.
+                val addrs = bindAddresses.ifEmpty { listOf(InetAddress.getLoopbackAddress()) }
+                val sockets = addrs.distinct().map { ServerSocket(port, 50, it) }
+                serverSockets = sockets
+                for (ss in sockets) {
+                    thread(name = "flametv-http-accept") {
+                        while (running) {
+                            try {
+                                val client = ss.accept()
+                                if (!permits.tryAcquire()) {
+                                    try { client.close() } catch (e: Exception) { /* ignore */ }
+                                    continue
+                                }
+                                thread { handle(client) }
+                            } catch (e: Exception) {
+                                if (!running) break
+                                // transient accept error: keep serving
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -53,12 +76,14 @@ class EmbeddedHttpServer(
 
     fun stop() {
         running = false
-        try {
-            serverSocket?.close()
-        } catch (e: Exception) {
-            // already closed
+        for (ss in serverSockets) {
+            try {
+                ss.close()
+            } catch (e: Exception) {
+                // already closed
+            }
         }
-        serverSocket = null
+        serverSockets = emptyList()
     }
 
     private fun handle(client: Socket) {
@@ -69,22 +94,45 @@ class EmbeddedHttpServer(
             }
         } catch (e: Exception) {
             // client went away mid-stream; not fatal
+        } finally {
+            permits.release()
         }
     }
 
+    /** Reads one CRLF/LF-terminated line, refusing lines over [MAX_LINE]. */
+    private fun readLineBounded(input: InputStream): String? {
+        val buf = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (buf.size() == 0) null else buf.toString("UTF-8")
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                buf.write(b)
+                if (buf.size() > MAX_LINE_BYTES) return null
+            }
+        }
+        return buf.toString("UTF-8")
+    }
+
     private fun serve(client: Socket) {
-        val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
-        val requestLine = reader.readLine() ?: return
+        val input = client.getInputStream()
+        val requestLine = readLineBounded(input) ?: return
         val parts = requestLine.split(" ")
         if (parts.size < 2) return
         val method = parts[0].uppercase()
         val rawPath = parts[1].substringBefore('?')
         var range: String? = null
+        var authorization: String? = null
+        var headerCount = 0
         while (true) {
-            val line = reader.readLine() ?: break
+            val line = readLineBounded(input) ?: break
             if (line.isEmpty()) break
-            if (line.startsWith("Range:", ignoreCase = true)) {
-                range = line.substringAfter(':').trim()
+            if (++headerCount > MAX_HEADERS) return
+            when {
+                line.startsWith("Range:", ignoreCase = true) ->
+                    range = line.substringAfter(':').trim()
+                line.startsWith("Authorization:", ignoreCase = true) ->
+                    authorization = line.substringAfter(':').trim()
             }
         }
 
@@ -112,14 +160,33 @@ class EmbeddedHttpServer(
             out.write(sb.toString().toByteArray(Charsets.UTF_8))
         }
 
-        fun sendText(code: Int, reason: String, body: String) {
+        fun sendText(code: Int, reason: String, body: String, extra: Map<String, String> = emptyMap()) {
             val bytes = body.toByteArray(Charsets.UTF_8)
-            sendHead(code, reason, "text/plain; charset=utf-8", bytes.size.toLong())
+            sendHead(code, reason, "text/plain; charset=utf-8", bytes.size.toLong(), extra)
             if (method != "HEAD") out.write(bytes)
             out.flush()
         }
 
-        if (!target.path.startsWith(rootCanon.path)) {
+        // Authentication first, before revealing anything about paths:
+        // unauthenticated clients get 401 whether or not the file exists.
+        val expected = credentialsProvider?.invoke()
+        if (expected != null && !isAuthorized(authorization, expected.first, expected.second)) {
+            sendText(
+                401, "Unauthorized", "Unauthorized",
+                mapOf("WWW-Authenticate" to "Basic realm=\"FlameTV library\"")
+            )
+            return
+        }
+        if (method != "GET" && method != "HEAD") {
+            sendText(405, "Method Not Allowed", "Method Not Allowed")
+            return
+        }
+        // Containment: the target must be the root itself or strictly
+        // beneath it. A bare startsWith(root) would also admit same-prefix
+        // siblings (root "FlameTV" vs "../FlameTV-secret/file").
+        val insideRoot = target.path == rootCanon.path ||
+            target.path.startsWith(rootCanon.path + File.separator)
+        if (!insideRoot) {
             sendText(403, "Forbidden", "Forbidden")
             return
         }
@@ -223,5 +290,28 @@ class EmbeddedHttpServer(
         out.write(head.toString().toByteArray(Charsets.UTF_8))
         if (method != "HEAD") out.write(bytes)
         out.flush()
+    }
+
+    private fun isAuthorized(authorization: String?, user: String, password: String): Boolean {
+        if (authorization.isNullOrBlank()) return false
+        val encoded = authorization.split(" ", limit = 2)
+            .takeIf { it.size == 2 && it[0].equals("Basic", ignoreCase = true) }
+            ?.get(1)?.trim() ?: return false
+        val provided = try {
+            Base64.decode(encoded, Base64.DEFAULT).toString(Charsets.UTF_8)
+        } catch (e: Exception) {
+            return false
+        }
+        val expected = "$user:$password"
+        return MessageDigest.isEqual(
+            provided.toByteArray(Charsets.UTF_8),
+            expected.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    companion object {
+        private const val MAX_CONNECTIONS = 16
+        private const val MAX_HEADERS = 100
+        private const val MAX_LINE_BYTES = 8 * 1024
     }
 }
