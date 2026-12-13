@@ -23,6 +23,10 @@ if [ -f "$PIDFILE" ]; then
 fi
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 IP=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')
+# Prefer the home Wi-Fi address; skip the Wi-Fi Direct (SiFi, 192.168.49.x)
+# address unless it is the only one - the app's built-in server (:8100)
+# serves that link, this fallback serves the regular LAN.
+[ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^192\.168\.49\.' | head -1)
 [ -n "$IP" ] || IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
 BIND="${IP:-127.0.0.1}"
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

@@ -62,6 +62,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     @Volatile
     private var lastUpdateCheckAt = 0L
 
+    @Volatile
+    private var lastDiscoveryAt = 0L
+
     fun saveSettings(settings: ServerSettings) {
         viewModelScope.launch {
             preferences.save(settings)
@@ -74,20 +77,26 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** One sync attempt. Returns the indexed count; throws on failure. */
+    private suspend fun performSync(settings: ServerSettings, mirrorForHosting: Boolean): Int {
+        preferences.save(settings, mirrorForHosting = mirrorForHosting)
+        val count = repository.syncVirtualFolder(
+            serverUrl = settings.serverUrl,
+            username = settings.username,
+            password = settings.password,
+            tmdbApiKey = settings.tmdbApiKey,
+            onProgress = { _syncStatus.value = it }
+        )
+        _syncStatus.value = "Done - indexed $count file(s) from ${settings.serverUrl}"
+        return count
+    }
+
     fun syncVirtualFolder(settings: ServerSettings, mirrorForHosting: Boolean = true) {
         if (_isSyncing.value) return
         viewModelScope.launch {
             _isSyncing.value = true
             try {
-                preferences.save(settings, mirrorForHosting = mirrorForHosting)
-                val count = repository.syncVirtualFolder(
-                    serverUrl = settings.serverUrl,
-                    username = settings.username,
-                    password = settings.password,
-                    tmdbApiKey = settings.tmdbApiKey,
-                    onProgress = { _syncStatus.value = it }
-                )
-                _syncStatus.value = "Done - indexed $count file(s) from ${settings.serverUrl}"
+                performSync(settings, mirrorForHosting)
             } catch (e: Exception) {
                 _syncStatus.value = "Sync failed: ${e.message}"
             } finally {
@@ -97,24 +106,43 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Zero-setup first run, called on every app launch:
-     *  - No saved server URL yet -> discover a FlameTV server on the Wi-Fi via
-     *    mDNS (the phone hosting the library); fall back to this device's own
-     *    built-in server at 127.0.0.1. The found URL is saved permanently.
-     *  - Either way the index is auto-synced, so a fresh install is watchable
-     *    immediately with no manual Server Setup step.
+     * Zero-setup sync, called on every app launch (and by the periodic
+     * refresh). Self-healing:
+     *  - Saved settings sync first. If that fails - or returns no videos
+     *    while the library previously had some (stale IP after a DHCP
+     *    change, rotated server token after a phone-app reinstall) - it
+     *    falls back to mDNS discovery instead of failing forever.
+     *  - With no saved URL/credentials yet, discovery runs first; with
+     *    nothing discovered it falls back to this device's own built-in
+     *    server at 127.0.0.1 using its current credentials.
+     * Discovery is throttled to once per 5 minutes so a dead server
+     * doesn't spam mDNS from the every-minute refresh.
      */
     fun autoSetupAndSync() {
         if (_isSyncing.value) return
         viewModelScope.launch(Dispatchers.IO) {
-            val saved = preferences.settings.first()
-            checkForUpdates()
-            // Discover when we have no URL yet, or no credentials yet
-            // (installs from before server auth existed have a URL but
-            // no token - discovery supplies it without user typing).
-            val needsDiscovery = saved.serverUrl.isBlank() || saved.username.isBlank()
-            if (needsDiscovery) {
-                val found = ServiceDiscovery.discover(getApplication())
+            _isSyncing.value = true
+            try {
+                val saved = preferences.settings.first()
+                checkForUpdates()
+                val needsDiscovery = saved.serverUrl.isBlank() || saved.username.isBlank()
+                var savedFailure: String? = null
+                if (!needsDiscovery) {
+                    savedFailure = try {
+                        val count = performSync(saved, mirrorForHosting = false)
+                        if (count > 0 || allItems.value.isEmpty()) null
+                        else "server returned no videos"
+                    } catch (e: Exception) {
+                        e.message ?: "sync error"
+                    }
+                    if (savedFailure == null) return@launch
+                    _syncStatus.value = "Saved server not responding - rediscovering…"
+                }
+                val now = System.currentTimeMillis()
+                val found = if (now - lastDiscoveryAt >= 5 * 60_000L) {
+                    lastDiscoveryAt = now
+                    ServiceDiscovery.discover(getApplication())
+                } else null
                 if (found != null) {
                     // Token from mDNS TXT when the host uses one; when
                     // it doesn't (explicit host password) keep whatever
@@ -130,26 +158,37 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         saved.copy(serverUrl = found.url)
                     }
                     _syncStatus.value = "Auto-discovered FlameTV server at ${found.url}"
-                    syncVirtualFolder(withServer, mirrorForHosting = false)
+                    runCatching { performSync(withServer, mirrorForHosting = false) }
+                        .onFailure { _syncStatus.value = "Sync failed: ${it.message}" }
                     return@launch
                 }
-                if (saved.serverUrl.isBlank()) {
-                    // No other server answered: use this device's own
-                    // built-in server over loopback, with its own
-                    // credentials (auto-token or explicit password).
+                val ownUrl = "http://127.0.0.1:${MediaServerService.PORT}"
+                if (saved.serverUrl.isBlank() || saved.serverUrl == ownUrl) {
+                    // No other server answered (or we saved our own
+                    // loopback but its token rotated): use this device's
+                    // built-in server with its CURRENT credentials.
                     val own = ServerAuth.credentials(getApplication())
                     val withOwn = saved.copy(
-                        serverUrl = "http://127.0.0.1:${MediaServerService.PORT}",
+                        serverUrl = ownUrl,
                         username = own.first,
                         password = own.second
                     )
-                    syncVirtualFolder(withOwn, mirrorForHosting = false)
+                    runCatching { performSync(withOwn, mirrorForHosting = false) }
+                        .onFailure { _syncStatus.value = "Sync failed: ${it.message}" }
                     return@launch
                 }
-                // Saved URL but discovery found nothing (e.g. the
-                // Termux fallback server on port 8000): sync as saved.
+                if (savedFailure != null) {
+                    _syncStatus.value = "Sync failed: $savedFailure " +
+                        "(nothing discovered - is the phone server running?)"
+                    return@launch
+                }
+                // URL saved, no credentials yet, nothing discovered
+                // (e.g. the Termux fallback server on port 8000): sync as saved.
+                runCatching { performSync(saved, mirrorForHosting = false) }
+                    .onFailure { _syncStatus.value = "Sync failed: ${it.message}" }
+            } finally {
+                _isSyncing.value = false
             }
-            syncVirtualFolder(saved, mirrorForHosting = false)
         }
     }
 
