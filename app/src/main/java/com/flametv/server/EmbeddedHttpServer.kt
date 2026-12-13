@@ -18,7 +18,11 @@ import kotlin.concurrent.thread
  * already understands) plus single-Range file serving so Media3 can stream and
  * seek. Thread-per-connection; only ever serves files under [root].
  */
-class EmbeddedHttpServer(private val root: File, private val port: Int) {
+class EmbeddedHttpServer(
+    private val root: File,
+    private val port: Int,
+    private val bindAddress: java.net.InetAddress? = null
+) {
 
     @Volatile
     private var running = false
@@ -29,7 +33,9 @@ class EmbeddedHttpServer(private val root: File, private val port: Int) {
         running = true
         thread(name = "flametv-http") {
             try {
-                val ss = ServerSocket(port)
+                // Bind to the LAN/Wi-Fi address only (never 0.0.0.0): the
+                // library must not be reachable from outside the home network.
+                val ss = if (bindAddress != null) ServerSocket(port, 50, bindAddress) else ServerSocket(port)
                 serverSocket = ss
                 while (running) {
                     try {

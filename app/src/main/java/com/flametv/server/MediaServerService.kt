@@ -13,6 +13,9 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 
 /**
  * Foreground service hosting the built-in media server. Serves the canonical
@@ -49,7 +52,7 @@ class MediaServerService : Service() {
         }
 
         val root = pickRoot()
-        server = EmbeddedHttpServer(root, PORT).also { it.start() }
+        server = EmbeddedHttpServer(root, PORT, pickLanAddress()).also { it.start() }
         if (hasVideos(root)) {
             advertise()
         }
@@ -95,6 +98,28 @@ class MediaServerService : Service() {
         const val PORT = 8100
         const val SERVICE_TYPE = "_flametv._tcp."
         const val SERVICE_NAME = "FlameTV"
+
+        /**
+         * The device's Wi-Fi/LAN IPv4 address (preferred), loopback as
+         * fallback. Binding only here keeps the library off every other
+         * interface (e.g. mobile data / hotspot WAN side) - the home LAN
+         * is the only place it is ever reachable, never the internet.
+         */
+        fun pickLanAddress(): InetAddress {
+            try {
+                val ifaces = NetworkInterface.getNetworkInterfaces().toList()
+                    .filter { it.isUp && !it.isLoopback }
+                val preferred = ifaces.firstOrNull { it.name.startsWith("wlan") }
+                    ?: ifaces.firstOrNull()
+                val addr = preferred?.inetAddresses?.toList()?.firstOrNull {
+                    it is Inet4Address && !it.isLoopbackAddress
+                }
+                if (addr != null) return addr
+            } catch (e: Exception) {
+                // fall through to loopback
+            }
+            return InetAddress.getLoopbackAddress()
+        }
 
         fun pickRoot(): File {
             val flame = File("/storage/emulated/0/FlameTV")
