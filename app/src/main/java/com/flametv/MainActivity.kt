@@ -88,6 +88,8 @@ private fun railDestinationsFor(isTelevision: Boolean): List<RailDestination> = 
     add(RailDestination("discover", "Discover", "✦"))
     add(RailDestination("movies", "Movies", "▦"))
     add(RailDestination("tv", "TV Shows", "▤"))
+    // Manual Sync button on TV: rediscover host + re-sync library
+    add(RailDestination("sync", "Sync Library", "⟳"))
     add(RailDestination("settings", "Server Setup", "⚙"))
 }
 
