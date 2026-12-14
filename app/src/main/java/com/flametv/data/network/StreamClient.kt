@@ -3,6 +3,7 @@ package com.flametv.data.network
 import com.flametv.data.repository.ServerSettings
 import okhttp3.Credentials
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -56,7 +57,9 @@ object StreamClient {
                 "Connect this device to the phone server in Server Setup first."
             )
         }
-        return HttpUrl.get(url)
+        return url.toHttpUrlOrNull() ?: throw IllegalStateException(
+            "Invalid server URL: $url"
+        )
     }
 
     private fun request(

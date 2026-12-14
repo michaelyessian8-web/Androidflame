@@ -144,13 +144,16 @@ def _find_link(request, cfg):
     for excluded in cfg.get("excluded_titles") or []:
         ex_norm = dr.normalize(excluded)
         if ex_norm and (ex_norm in wanted_norm or wanted_norm in ex_norm):
-            return "", f"excluded by user configuration ({excluded})", "no-source"
+            return "", f"excluded by user configuration ({excluded})", False
     if request.get("magnet"):
         return request["magnet"].strip(), "magnet supplied with the request", "found"
     if request.get("torrentUrl"):
         return request["torrentUrl"].strip(), "torrent URL supplied with the request", "found"
 
-    cap = cfg.get("max_torrent_bytes")
+    # Streaming copies are temporary and deleted after playback, so do not
+    # inherit the permanent auto-download size cap. Set "max_stream_bytes"
+    # explicitly only if a deliberate stream ceiling is wanted.
+    cap = cfg.get("max_stream_bytes")
     best = None
     best_label = ""
     oversized = None
@@ -197,14 +200,14 @@ def _find_link(request, cfg):
         _score, _magnet, title, _link, size = oversized
         return "", (
             f"best source is {_fmt(size)}, above the "
-            f"{_fmt(cap)} auto limit - paste a magnet to override"
-        ), "no-source"
+            f"{_fmt(cap)} streaming limit - paste a magnet to override"
+        ), False
     if not (cfg.get("json_api_sources") or feeds):
         return "", (
             "no torrent source configured; add rss_feeds or json_api_sources "
             "in ~/flametv-automation.json, or paste a magnet"
-        ), "no-source"
-    return "", "no source matched this title closely enough (yet)", "no-source"
+        ), False
+    return "", "no source matched this title closely enough (yet)", False
 
 
 # --------------------------------------------------------------------------
@@ -508,7 +511,7 @@ def start(request):
                     state = _refresh_file_choice(state, torrent, trans)
                 return _describe(state, torrent)
         link, detail, found = _find_link(request, cfg)
-        if not found:
+        if not found or not link:
             return {
                 "ok": True, "id": "", "title": title, "state": "no-source",
                 "detail": detail, "path": "", "size": 0, "downloaded": 0,
