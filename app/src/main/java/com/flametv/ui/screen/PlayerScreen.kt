@@ -105,6 +105,38 @@ private fun isCodecError(error: PlaybackException): Boolean {
 }
 
 /**
+ * Auto-switch to the server-transcoded (?tr=1) stream ONLY when the
+ * failure is clearly an unsupported-source-codec case (e.g. HEVC Main10 /
+ * AV1 / VP9 on a device whose MediaCodec rejects it) AND the source
+ * filename/URL looks like such a codec. This prevents false positives on
+ * plain H.264 files (e.g. Wildwood): a transient decoder/network glitch
+ * on an H.264 file must NOT trigger the no-seek live transcode stream,
+ * which would freeze/restart playback. Batman (x265/10bit) still
+ * auto-switches.
+ */
+private fun shouldAutoTranscode(error: PlaybackException, fileName: String, url: String): Boolean {
+    val name = (fileName + " " + url).lowercase()
+    val looksLikeHardCodec = name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
+        name.contains("10bit") || name.contains("10-bit") || name.contains("hi10") ||
+        name.contains("av01") || name.contains(" av1") || name.contains(".av1") ||
+        name.contains("vp9") || name.contains("hdr10") || name.contains("dovi") || name.contains("dolby vision")
+    if (!looksLikeHardCodec) return false
+    if (error.errorCode in 3001..3004) return true
+    var cause: Throwable? = error
+    while (cause != null) {
+        val cn = cause.javaClass.simpleName.lowercase()
+        val m = cause.message?.lowercase().orEmpty()
+        if (cn.contains("mediacodec") || cn.contains("decoder")) return true
+        if (m.contains("video/hevc") || m.contains("video/av01") || m.contains("main10") ||
+            m.contains("unsupported profile") || m.contains("unsupported level") ||
+            m.contains("decoder") || m.contains("mediacodec") || m.contains("decoding failed")
+        ) return true
+        cause = cause.cause
+    }
+    return false
+}
+
+/**
  * Builds the compatible-stream (transcoded) URL for an item.
  *
  * The built-in APK server (:8100) serves files directly and cannot
@@ -369,60 +401,22 @@ fun PlayerScreen(
                 if (state == Player.STATE_ENDED && nextEpisode != null) showNext = true
             }
 
-            private fun isCodecErrorRealtime(error: PlaybackException): Boolean {
-    // 1) Media3 decoder-error code range
-    if (error.errorCode in 3001..3004) return true
-    // 2) Cause chain contains "mediacodec" / "decoder" in class name
-    var cause: Throwable? = error
-    while (cause != null) {
-        val name = cause.javaClass.simpleName.lowercase()
-        if (name.contains("decoder") || name.contains("mediacodec")) return true
-        cause = cause.cause
-    }
-    // 3) Error message keywords that clearly indicate a source-format
-    //    / decoder mismatch (HEVC Main10, AV01, VP9) — not a transient
-    //    network/parse issue on a compatible file.
-    val msg = error.message?.lowercase().orEmpty()
-    if (msg.contains("video/hevc") || msg.contains("video/av01") ||
-        msg.contains("main10") || msg.contains("unsupported profile") ||
-        msg.contains("unsupported level") || msg.contains("decoder prohibited")
-    ) return true
-    // 4) Fallback: any remaining cause whose message contains "decoder"
-    //    or "mediacod" suggests the device's decoder can't handle the source.
-    cause = error
-    while (cause != null) {
-        val m = cause.message?.lowercase().orEmpty()
-        if (m.contains("decoder") || m.contains("mediacodec")) return true
-        cause = cause.cause
-    }
-    return false
-}
-
-override fun onPlayerError(error: PlaybackException) {
+            override fun onPlayerError(error: PlaybackException) {
                 playbackError = error.message ?: "Playback error (code ${error.errorCode})"
-                // Only auto-switch to the compatible (server-transcoded) stream
-                // when the error is clearly a decoder codec mismatch (e.g. HEVC
-                // Main10 on a phone whose MediaCodec rejects it).  For other error
-                // types (network, parsing, format compatibility on already-decodable
-                // files such as H.264) we do NOT auto-switch — the error panel
-                // offers "Play compatible stream" as a manual escape hatch so the
-                // user can opt-in without us second-guessing the file format.
-                if (isCodecErrorRealtime(error)) {
+                // Auto-switch to the server-transcoded (?tr=1) stream only for
+                // files that are actually an unsupported codec on this device
+                // (HEVC 10-bit/AV1/VP9 by filename) AND the error is a decoder
+                // failure. This prevents plain H.264 (e.g. Wildwood) from being
+                // forced into the no-seek live transcode stream on a transient
+                // glitch, which caused freezing/restart. Manual "Play compatible
+                // stream" remains available on the error panel for real cases.
+                if (shouldAutoTranscode(error, item.fileName, item.url) && !useTranscoded) {
                     codecError = true
-                    // Switch once to the compatible (server-transcoded)
-                    // stream instead of dead-ending on the decoder error.
-                    // If that stream also fails, the error panel offers
-                    // "Play original stream" as the way back.
-                    if (!useTranscoded) {
-                        useTranscoded = true
-                        playbackError = ""
-                        hint = "Re-encoding a compatible stream…"
-                    }
+                    useTranscoded = true
+                    playbackError = ""
+                    hint = "Re-encoding a compatible stream…"
                 } else {
-                    // Non-realtime / transient error: keep useTranscoded as-is
-                    // so the error panel can offer manual choices.
-                    codecError = false
-                    playbackError = error.message ?: "Playback error (code ${error.errorCode})"
+                    codecError = isCodecError(error)
                 }
             }
         }
