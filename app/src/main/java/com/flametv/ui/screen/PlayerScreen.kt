@@ -197,6 +197,7 @@ fun PlayerScreen(
     val context = LocalContext.current
     val all by viewModel.allItems.collectAsState()
     val settings by viewModel.settings.collectAsState()
+    val streamState by viewModel.streamStatus.collectAsState()
     val transient = itemOverride != null
     val item = itemOverride ?: remember(all, itemId) { all.firstOrNull { it.id == itemId } }
 
@@ -686,6 +687,30 @@ fun PlayerScreen(
                     )
                 }
         )
+
+        // Stream-type label for transient (host-streamed) playback, so the
+        // viewer can tell a temporary magnet stream from a saved library
+        // file on both phone and TV. Library-file playback (non-transient)
+        // needs no chip.
+        if (transient) {
+            val chipLabel = streamState?.label?.takeIf { it.isNotBlank() }
+                ?: if (streamState?.kind == "library") {
+                    "Library file · saved on phone"
+                } else {
+                    "Magnet stream · temporary (auto-deletes)"
+                }
+            Box(
+                Modifier.align(Alignment.TopStart).padding(16.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    "⚡ $chipLabel",
+                    color = Color.White, fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
 
         // Audio-language dropdown, shown whenever the file has more than one
         // audio track. D-pad Up opens it on TV; tap opens it on the phone.

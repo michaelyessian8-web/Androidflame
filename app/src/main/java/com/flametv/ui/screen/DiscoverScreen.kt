@@ -139,13 +139,13 @@ fun DiscoverScreen(
                 )
                 Text(
                     if (canRequest) {
-                        "Browse the full TMDB catalogue. Tap “Play now” to watch " +
-                            "instantly on this device or the TV - the phone streams " +
-                            "it and deletes the copy afterwards. Tap a poster to queue " +
-                            "a permanent download instead."
+                        "Browse the full TMDB catalogue. Tap “⚡ Stream now” to watch a magnet " +
+                            "stream instantly - nothing is saved on this device or the TV, " +
+                            "the temporary copy deletes itself afterwards. Tap a poster " +
+                            "to queue a permanent download instead."
                     } else {
-                        "Browse the full TMDB catalogue and tap “Play now” to stream " +
-                            "through the phone. Nothing is stored on this device. " +
+                        "Browse the full TMDB catalogue and tap “⚡ Stream now” (magnet) to " +
+                            "stream through the phone. Nothing is stored on this device. " +
                             "Permanent downloads are queued from the phone app."
                     },
                     color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp,
@@ -293,6 +293,17 @@ fun DiscoverScreen(
                     Text(
                         activeStream.detail.ifBlank { "Buffering…" },
                         color = TextSecondary, fontSize = 12.sp, lineHeight = 18.sp
+                    )
+                    Text(
+                        activeStream.label.ifBlank {
+                            if (activeStream.kind == "library") {
+                                "Library file · saved on phone"
+                            } else {
+                                "Magnet stream · temporary — nothing saved"
+                            }
+                        },
+                        color = Color(0xFFFFCC80), fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
@@ -497,7 +508,7 @@ private fun TmdbRequestCard(
         )
         val hint = when {
             inLibrary -> "Already in library"
-            !canRequest -> "▶ Play now"
+            !canRequest -> "⚡ Stream now (magnet)"
             requestState != null -> requestStateLabel(requestState)
             else -> "＋ Tap to request"
         }
@@ -520,7 +531,7 @@ private fun TmdbRequestCard(
                 .height(32.dp)
                 .tvActivate { onPlay() }
         ) {
-            Text("▶ Play", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("⚡ Stream now", fontSize = 11.sp, fontWeight = FontWeight.Bold)
         }
     }
 }

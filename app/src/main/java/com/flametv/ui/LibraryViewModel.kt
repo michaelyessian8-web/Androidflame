@@ -529,7 +529,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         overview = overview,
                         tmdbId = tmdbId,
                         mediaType = mediaType,
-                        sizeBytes = status.size
+                        sizeBytes = status.size,
+                        sourceLabel = status.label.ifBlank {
+                            if (status.kind == "library") "Library file · saved on phone"
+                            else "Magnet stream · temporary"
+                        }
                     )
                 } else if (status.failed) {
                     _streamMessage.value = status.detail.ifBlank {
@@ -860,7 +864,9 @@ data class StreamPlayback(
     val overview: String,
     val tmdbId: Int,
     val mediaType: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    /** Stream-type label: magnet (temporary) vs library (saved file). */
+    val sourceLabel: String = ""
 ) {
     fun toMediaItem(): MediaItemEntity = MediaItemEntity(
         id = -(kotlin.math.abs(tmdbId).coerceAtLeast(1)),

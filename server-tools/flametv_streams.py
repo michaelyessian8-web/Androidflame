@@ -44,6 +44,10 @@ IDLE_SECONDS = 30 * 60          # no byte served -> delete the temporary copy
 MAX_LIFETIME = 6 * 60 * 60      # hard cap even if something keeps polling
 # Start watching after this much contiguous data at most...
 BUFFER_BYTES = 96 * 1024 * 1024
+# Playback may start much earlier than the comfy buffer: the HTTP layer
+# holds the response open at the download frontier and resumes as pieces
+# land, so a magnet stream starts after this much contiguous data.
+MIN_READY_BYTES = 32 * 1024 * 1024
 # ...but if the whole file is this close, finish it first (perfect seeking).
 FAST_FINISH_SECONDS = 180
 
@@ -361,6 +365,19 @@ def _available_bytes(torrent, file_index, file_size):
 
 def _describe(state, torrent=None, error=""):
     """Public status payload shared by /stream/start and /stream/status."""
+    # Two clearly-labelled stream types:
+    #  - "magnet": temporary torrent stream. Pieces download into a temp
+    #    folder on the host and everything is deleted when playback stops;
+    #    nothing is saved to the library or storage.
+    #  - "library": streams an already-downloaded/saved library file (or
+    #    attaches to its in-progress download) in place; never deleted.
+    external = bool(state.get("external"))
+    kind = "library" if external else "magnet"
+    label = (
+        "Library file \u00b7 saved on phone"
+        if external
+        else "Magnet stream \u00b7 temporary (auto-deletes, nothing saved)"
+    )
     payload = {
         "ok": True,
         "id": state.get("id", ""),
@@ -376,6 +393,8 @@ def _describe(state, torrent=None, error=""):
         "eta": -1,
         "ready": False,
         "speed": "",
+        "kind": kind,
+        "label": label,
     }
     if error:
         payload["state"] = "error"
@@ -406,20 +425,19 @@ def _describe(state, torrent=None, error=""):
     remain = max(0, size - done)
     eta = int(remain / rate) if rate > 0 else -1
     progress = (done / size) if size > 0 else 0.0
-    # Playable when the file is essentially whole, OR when we have a solid
-    # contiguous buffer and waiting for 100% would take a long time.
+    # Playable when the file is essentially whole, OR as soon as a usable
+    # contiguous prefix exists: sequential download fills in order and the
+    # HTTP layer holds the connection open at the frontier, resuming as
+    # pieces arrive - so watching starts now instead of waiting for a
+    # large buffer (previously 96 MiB, which could stall forever when one
+    # early piece was missing from the swarm).
     complete = size > 0 and done >= size - (4 * 1024 * 1024)
-    well_buffered = done >= min(size, BUFFER_BYTES)
-    if complete:
-        ready = True
-    elif well_buffered and (eta < 0 or eta > FAST_FINISH_SECONDS):
-        ready = True
-    else:
-        ready = False
+    startable = size > 0 and done >= min(size, MIN_READY_BYTES)
+    ready = complete or startable
     if ready:
         payload["state"] = "ready"
         payload["detail"] = "Ready to stream" + (
-            "" if complete else " (buffered ahead)"
+            "" if complete else " (downloads ahead as you watch)"
         )
         payload["path"] = "/stream/%s/%s" % (
             state["id"],
