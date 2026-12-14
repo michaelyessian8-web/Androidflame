@@ -305,6 +305,15 @@ fun DiscoverScreen(
                         color = Color(0xFFFFCC80), fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    if (activeStream.freeBytes > 0 && activeStream.budgetBytes > 0) {
+                        Text(
+                            "Phone storage: %.1f GiB free \u00b7 a new stream may use up to %.1f GiB".format(
+                                activeStream.freeBytes / 1073741824.0,
+                                activeStream.budgetBytes / 1073741824.0
+                            ),
+                            color = TextSecondary, fontSize = 12.sp, lineHeight = 18.sp
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { viewModel.cancelStream() },

@@ -37,7 +37,11 @@ data class StreamStatus(
     /** "magnet" (temporary torrent stream) or "library" (saved file). */
     val kind: String = "",
     /** Human-readable stream-type label from the host. */
-    val label: String = ""
+    val label: String = "",
+    /** Free bytes on the phone host (0 = unknown). */
+    val freeBytes: Long = 0,
+    /** Max bytes available for a new temporary stream (0 = unknown). */
+    val budgetBytes: Long = 0
 ) {
     val failed: Boolean get() = state == "no-source" || state == "error"
     val finished: Boolean get() = state == "stopped"
@@ -103,7 +107,9 @@ object StreamClient {
             ready = json.optBoolean("ready", false),
             speed = json.optString("speed"),
             kind = json.optString("kind"),
-            label = json.optString("label")
+            label = json.optString("label"),
+            freeBytes = json.optLong("freeBytes"),
+            budgetBytes = json.optLong("budgetBytes")
         )
     }
 

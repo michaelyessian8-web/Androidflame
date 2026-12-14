@@ -139,6 +139,69 @@ def _fmt(size):
 
 
 # --------------------------------------------------------------------------
+# Storage budget: a temporary stream may never fill the phone's storage.
+# Each new magnet stream is given at most:
+#   free space - safety reserve - sizes promised to other live streams
+# The reserve (5% of the disk, clamped to 2-10 GiB) keeps room for the OS,
+# permanent downloads and other apps. Library (external) streams are
+# exempt: their files already occupy space that "free" no longer counts.
+# --------------------------------------------------------------------------
+
+def _disk_space(path=None):
+    """(free, total) bytes on the filesystem holding the stream folder."""
+    target = path or ROOT
+    while target and not os.path.exists(target):
+        target = os.path.dirname(target)
+    try:
+        st = os.statvfs(target or "/")
+    except OSError:
+        return 0, 0
+    return int(st.f_bavail * st.f_frsize), int(st.f_blocks * st.f_frsize)
+
+
+def _reserve_bytes(total):
+    if not total:
+        return 2 * 1024 * 1024 * 1024
+    return max(
+        2 * 1024 * 1024 * 1024,
+        min(10 * 1024 * 1024 * 1024, total // 20),
+    )
+
+
+def _other_stream_bytes(exclude_id=None):
+    total = 0
+    for state in _all_states():
+        if state.get("id") == exclude_id or state.get("external"):
+            continue
+        if state.get("state") in ("stopped", "error"):
+            continue
+        total += int(state.get("size") or 0)
+    return total
+
+
+def _stream_budget(exclude_id=None):
+    """(budget, free, reserve): max size for a new temporary stream."""
+    free, total = _disk_space()
+    reserve = _reserve_bytes(total)
+    budget = free - reserve - _other_stream_bytes(exclude_id)
+    return max(0, budget), free, reserve
+
+
+def _space_detail(size, exclude_id=None):
+    """Explanation when size exceeds the current stream budget, else ""."""
+    budget, free, reserve = _stream_budget(exclude_id)
+    if not size or size <= budget:
+        return ""
+    return (
+        "Not enough free space on the phone for this stream: it needs %s, "
+        "but only %s is available for streams (%s free, %s kept in "
+        "reserve). Free up space, stop another stream, or choose a "
+        "smaller source."
+        % (_fmt(size), _fmt(budget), _fmt(free), _fmt(reserve))
+    )
+
+
+# --------------------------------------------------------------------------
 # Source resolution (same matching rules as the download-request worker)
 # --------------------------------------------------------------------------
 
@@ -149,15 +212,30 @@ def _find_link(request, cfg):
         ex_norm = dr.normalize(excluded)
         if ex_norm and (ex_norm in wanted_norm or wanted_norm in ex_norm):
             return "", f"excluded by user configuration ({excluded})", False
+    # Supplied magnets/.torrent URLs have no known size up front, so they
+    # skip the picker cap; start()/status()/gc() enforce the same budget
+    # as soon as the file size is known (see _space_detail).
     if request.get("magnet"):
         return request["magnet"].strip(), "magnet supplied with the request", "found"
     if request.get("torrentUrl"):
         return request["torrentUrl"].strip(), "torrent URL supplied with the request", "found"
 
     # Streaming copies are temporary and deleted after playback, so do not
-    # inherit the permanent auto-download size cap. Set "max_stream_bytes"
-    # explicitly only if a deliberate stream ceiling is wanted.
-    cap = cfg.get("max_stream_bytes")
+    # inherit the permanent auto-download size cap. Instead the ceiling is
+    # dynamic: whatever the phone can spare right now (free space minus a
+    # safety reserve minus other live streams). An explicit
+    # "max_stream_bytes" config may still lower it further.
+    budget, free, reserve = _stream_budget()
+    if budget <= 0:
+        return "", (
+            "Not enough free space on the phone to start a stream: %s "
+            "free, %s kept in reserve. Free up space or stop another "
+            "stream first." % (_fmt(free), _fmt(reserve))
+        ), False
+    cap = budget
+    cfg_cap = cfg.get("max_stream_bytes")
+    if cfg_cap:
+        cap = min(cap, int(cfg_cap))
     best = None
     best_label = ""
     oversized = None
@@ -203,8 +281,9 @@ def _find_link(request, cfg):
     if oversized:
         _score, _magnet, title, _link, size = oversized
         return "", (
-            f"best source is {_fmt(size)}, above the "
-            f"{_fmt(cap)} streaming limit - paste a magnet to override"
+            f"best source is {_fmt(size)}, above the {_fmt(cap)} currently "
+            f"available for a stream (phone free space minus reserve) - "
+            f"waiting for a smaller source fits better"
         ), False
     if not (cfg.get("json_api_sources") or feeds):
         return "", (
@@ -378,6 +457,7 @@ def _describe(state, torrent=None, error=""):
         if external
         else "Magnet stream \u00b7 temporary (auto-deletes, nothing saved)"
     )
+    budget, free, reserve = _stream_budget(exclude_id=state.get("id"))
     payload = {
         "ok": True,
         "id": state.get("id", ""),
@@ -395,6 +475,9 @@ def _describe(state, torrent=None, error=""):
         "speed": "",
         "kind": kind,
         "label": label,
+        "freeBytes": free,
+        "budgetBytes": budget,
+        "reserveBytes": reserve,
     }
     if error:
         payload["state"] = "error"
@@ -621,6 +704,7 @@ def start(request):
     """Resolve + add a streaming torrent. Returns a status payload."""
     with _lock:
         cfg = _cfg()
+        _budget, _free, _reserve = _stream_budget()
         title = str(request.get("title") or "Untitled").strip()
         media_type = str(request.get("mediaType") or "movie")
         # Library title already downloading/present on the host: attach to
@@ -656,7 +740,8 @@ def start(request):
                 "ok": True, "id": "", "title": title, "state": "no-source",
                 "detail": detail, "path": "", "size": 0, "downloaded": 0,
                 "progress": 0.0, "rate": 0, "eta": -1, "ready": False,
-                "speed": "",
+                "speed": "", "kind": "magnet", "freeBytes": _free,
+                "budgetBytes": _budget,
             }
         sid = _sid()
         download_dir = os.path.join(ROOT, sid)
@@ -674,6 +759,7 @@ def start(request):
                 "detail": "could not start torrent: %s" % error,
                 "path": "", "size": 0, "downloaded": 0, "progress": 0.0,
                 "rate": 0, "eta": -1, "ready": False, "speed": "",
+                "kind": "magnet", "freeBytes": _free, "budgetBytes": _budget,
             }
         arguments = response.get("arguments") or {}
         info = arguments.get("torrent-added") or arguments.get("torrent-duplicate") or {}
@@ -685,6 +771,7 @@ def start(request):
                 "detail": "Transmission did not return a torrent hash",
                 "path": "", "size": 0, "downloaded": 0, "progress": 0.0,
                 "rate": 0, "eta": -1, "ready": False, "speed": "",
+                "kind": "magnet", "freeBytes": _free, "budgetBytes": _budget,
             }
         external = "torrent-duplicate" in arguments
         file_root = download_dir
@@ -738,7 +825,22 @@ def start(request):
         _save(state)
         torrent = _torrent(trans, torrent_hash)
         if torrent:
-            _refresh_file_choice(state, torrent, trans)
+            state = _refresh_file_choice(state, torrent, trans)
+        if not external:
+            over_detail = _space_detail(
+                int(state.get("size") or 0), exclude_id=sid
+            )
+            if over_detail:
+                stop(sid)
+                return {
+                    "ok": True, "id": "", "title": title, "state": "error",
+                    "detail": over_detail, "path": "",
+                    "size": int(state.get("size") or 0), "downloaded": 0,
+                    "progress": 0.0, "rate": 0, "eta": -1, "ready": False,
+                    "speed": "", "kind": "magnet",
+                    "label": "Magnet stream \u00b7 temporary (auto-deletes, nothing saved)",
+                    "freeBytes": _free, "budgetBytes": _budget,
+                }
         return _describe(state, _safe_torrent(cfg, state))
 
 
@@ -778,6 +880,15 @@ def status(sid, touch=False):
             torrent.get("metadataPercentComplete") or 0
         ) >= 1.0:
             state = _refresh_file_choice(state, torrent, trans)
+        if not state.get("external"):
+            size = int(state.get("size") or 0)
+            free, total = _disk_space()
+            if size and free < _reserve_bytes(total):
+                detail = _space_detail(size, exclude_id=sid)
+                if detail:
+                    detail = "Stopped to protect phone storage: " + detail
+                    stop(sid)
+                    return _describe(state, None, detail)
         return _describe(state, torrent)
 
 
@@ -872,4 +983,31 @@ def gc():
                 removed.append(state["id"])
             except Exception:  # noqa: BLE001
                 pass
+    # Storage backstop: if free space has fallen into the safety reserve
+    # (e.g. a stream pre-allocated a huge file), evict the largest
+    # temporary streams first until the reserve is restored. Library
+    # files are never touched.
+    try:
+        free, total = _disk_space()
+        reserve = _reserve_bytes(total)
+        if free < reserve:
+            candidates = [
+                s for s in _all_states()
+                if not s.get("external")
+                and s.get("state") not in ("stopped", "error")
+            ]
+            candidates.sort(
+                key=lambda s: int(s.get("size") or 0), reverse=True
+            )
+            for state in candidates:
+                if free >= reserve:
+                    break
+                try:
+                    stop(state["id"])
+                    removed.append(state["id"])
+                except Exception:  # noqa: BLE001
+                    pass
+                free, _total = _disk_space()
+    except Exception:  # noqa: BLE001 - gc must never raise
+        pass
     return removed
