@@ -68,6 +68,35 @@ POLL_SECONDS = 20
 RETRY_SECONDS = 60 * 60
 MAX_FEED_BYTES = 4 * 1024 * 1024
 MAGNET_RE = re.compile(r"magnet:\?[^\"'<>\s]+", re.I)
+
+# Public tracker defaults appended to magnets that carry none (or only dead
+# ones). Search APIs such as apibay return bare info-hashes; without trackers
+# - and with DHT/PEX disabled by the privacy guard - such torrents can never
+# find peers again once the cached swarm expires. Trackers are only ever
+# contacted over the VPN-bound Transmission session, so this does not expose
+# the home IP.
+DEFAULT_TRACKERS = ['udp://tracker.opentrackr.org:1337/announce', 'udp://open.stealth.si:80/announce', 'udp://tracker.openbittorrent.com:6969/announce', 'udp://tracker.torrent.eu.org:451/announce', 'udp://47.ip-51-68-199.eu:6969/announce', 'udp://9.rarbg.me:2780/announce', 'udp://9.rarbg.to:2710/announce', 'udp://tracker.cyberia.is:6969/announce', 'udp://tracker.dler.org:6969/announce', 'udp://tracker.internetwarriors.net:1337/announce', 'udp://tracker.leechers-paradise.org:6969/announce', 'udp://tracker.pirateparty.gr:6969/announce', 'udp://tracker.tiny-vps.com:6969/announce', 'http://p4p.arenabg.com:1337/announce', 'udp://opentracker.i2p.rocks:6969/announce', 'udp://tracker.coppersurfer.tk:6969/announce']
+
+
+def with_default_trackers(link):
+    """Append DEFAULT_TRACKERS to a magnet link (missing ones only)."""
+    if not link or not link.lower().startswith("magnet:"):
+        return link
+    try:
+        query = urllib.parse.urlparse(link).query
+        have = {
+            value for key, value in urllib.parse.parse_qsl(query)
+            if key == "tr"
+        }
+    except Exception:  # noqa: BLE001 - fall through and append all
+        have = set()
+    extra = "".join(
+        "&tr=" + urllib.parse.quote(url, safe="")
+        for url in DEFAULT_TRACKERS
+        if url not in have
+    )
+    return link + extra if extra else link
+
 YEAR_RE = re.compile(r"(?<![0-9])(19\d{2}|20\d{2})(?![0-9])")
 EPISODE_RE = re.compile(r"s(\d{1,2})e(\d{1,3})", re.I)
 
@@ -633,6 +662,7 @@ class Transmission:
     def add(self, link, download_dir):
         if not link.lower().startswith(("magnet:", "http://", "https://")):
             raise TransmissionError("refusing unsupported link scheme")
+        link = with_default_trackers(link)
         response = self._post(
             {
                 "method": "torrent-add",

@@ -505,7 +505,7 @@ def _add_arguments(link, download_dir):
                 return arguments
         except Exception:  # noqa: BLE001 - let Transmission try the URL
             pass
-    arguments["filename"] = link
+    arguments["filename"] = dr.with_default_trackers(link)
     return arguments
 
 
