@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -331,21 +333,30 @@ private fun NavigationRail(
     destinations: List<RailDestination>,
     onSelect: (String) -> Unit
 ) {
+    // Adaptive density: a 1080p TV is often only ~540dp tall, and the roomy
+    // rail (header + 7 items at ~83dp each ≈ 680dp) overflows it, cutting off
+    // the last destinations. On short screens switch to a compact rail
+    // (~470dp total) and allow scrolling as a safety net so every item stays
+    // reachable (D-pad focus scrolls the column automatically).
+    val compact = LocalConfiguration.current.screenHeightDp < 700
     Column(
-        Modifier.width(104.dp).fillMaxSize().background(Color(0xFF0E0E12))
-            .padding(top = 28.dp),
+        Modifier.width(if (compact) 96.dp else 104.dp).fillMaxSize()
+            .background(Color(0xFF0E0E12))
+            .verticalScroll(rememberScrollState())
+            .padding(top = if (compact) 12.dp else 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Top
     ) {
-        Text("FLAME", color = FlameRed, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-        Text("TV", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 26.dp))
+        Text("FLAME", color = FlameRed, fontSize = if (compact) 15.sp else 17.sp, fontWeight = FontWeight.Bold)
+        Text("TV", color = Color.White, fontSize = if (compact) 15.sp else 17.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(bottom = if (compact) 10.dp else 26.dp))
         destinations.forEach { dest ->
             RailItem(
                 glyph = dest.glyph,
                 label = dest.label,
                 selected = currentRoute == dest.route || (dest.route == "tv" && currentRoute.startsWith("details")),
-                onClick = { onSelect(dest.route) }
+                onClick = { onSelect(dest.route) },
+                compact = compact
             )
         }
     }
@@ -384,25 +395,26 @@ private fun BottomNavBar(
 }
 
 @Composable
-private fun RailItem(glyph: String, label: String, selected: Boolean, onClick: () -> Unit) {
+private fun RailItem(glyph: String, label: String, selected: Boolean, onClick: () -> Unit, compact: Boolean = false) {
     var focused by remember { mutableStateOf(false) }
     Column(
-        Modifier.padding(vertical = 6.dp).width(92.dp)
+        Modifier.padding(vertical = if (compact) 3.dp else 6.dp).width(if (compact) 86.dp else 92.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) SurfaceDark else Color.Transparent)
             .border(2.dp, if (focused) Color.White else Color.Transparent, RoundedCornerShape(10.dp))
             .onFocusChanged { focused = it.isFocused }
             .tvClickable { onClick() }
-            .padding(vertical = 12.dp),
+            .padding(vertical = if (compact) 7.dp else 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(glyph, color = if (selected || focused) Color.White else TextSecondary, fontSize = 24.sp)
+        Text(glyph, color = if (selected || focused) Color.White else TextSecondary, fontSize = if (compact) 20.sp else 24.sp)
         Text(
             label,
             color = if (selected || focused) Color.White else TextSecondary,
-            fontSize = 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            fontSize = if (compact) 10.sp else 12.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
             textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp, start = 4.dp, end = 4.dp)
+            maxLines = 1,
+            modifier = Modifier.fillMaxWidth().padding(top = if (compact) 2.dp else 4.dp, start = 4.dp, end = 4.dp)
         )
     }
 }
