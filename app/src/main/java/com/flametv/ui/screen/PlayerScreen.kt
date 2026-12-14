@@ -368,17 +368,16 @@ fun PlayerScreen(
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
-            // Always prefer English audio (and English text when subtitles
-            // are enabled) for multi-language files - many rips put Italian
-            // or another language first, which used to play by default.
-            .setTrackSelectionParameters(
-                TrackSelectionParameters.Builder(context)
+            .build()
+            .apply {
+                // Always prefer English audio (and English text when
+                // subtitles are enabled) for multi-language files - many
+                // rips put Italian or another language first, which used
+                // to play by default. Must be set before prepare().
+                trackSelectionParameters = TrackSelectionParameters.Builder(context)
                     .setPreferredAudioLanguage("en")
                     .setPreferredTextLanguage("en")
                     .build()
-            )
-            .build()
-            .apply {
                 val mediaBuilder = MediaItem.Builder().setUri(streamUrl)
                 // Explicit container MIME type: Media3 then demuxes correctly
                 // even when a server sends application/octet-stream, so MP4,
