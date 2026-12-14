@@ -29,6 +29,7 @@ import hmac
 import html
 import json
 import os
+import select
 import shutil
 import socket
 import socketserver
@@ -50,6 +51,102 @@ except Exception as _streams_error:  # noqa: BLE001
     sys.stderr.write(
         "[serve_library] streaming disabled: %s\n" % _streams_error
     )
+
+
+# --------------------------------------------------------------------------
+# Transcode probing (cached per file version)
+# --------------------------------------------------------------------------
+
+_PROBE_CACHE = {}
+_PROBE_LOCK = threading.Lock()
+_HW_ENCODE_OK = None
+_TEXT_SUB_CODECS = {"subrip", "ass", "ssa", "mov_text", "text", "webvtt", "ttml"}
+_HW_DECODERS = {
+    "hevc": "hevc_mediacodec",
+    "h264": "h264_mediacodec",
+    "av1": "av1_mediacodec",
+    "vp9": "vp9_mediacodec",
+    "mpeg2video": "mpeg2_mediacodec",
+    "mpeg4": "mpeg4_mediacodec",
+}
+
+
+def _find_binary(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    for cand in (
+        "/data/data/com.termux/files/usr/bin/" + name,
+        "/usr/bin/" + name,
+        "/usr/local/bin/" + name,
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _probe_media(path):
+    """ffprobe stream list for path (cached), or None when unavailable."""
+    try:
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+    with _PROBE_LOCK:
+        if key in _PROBE_CACHE:
+            return _PROBE_CACHE[key]
+    streams = None
+    ffprobe = _find_binary("ffprobe")
+    if ffprobe:
+        try:
+            out = subprocess.run(
+                [
+                    ffprobe, "-hide_banner", "-loglevel", "error",
+                    "-show_entries",
+                    "stream=index,codec_type,codec_name,width,height,"
+                    "disposition:stream_tags=language",
+                    "-of", "json", path,
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            if out.returncode == 0:
+                streams = (json.loads(out.stdout or "{}").get("streams") or [])
+        except Exception:  # noqa: BLE001 - probe is best-effort
+            streams = None
+    with _PROBE_LOCK:
+        _PROBE_CACHE[key] = streams
+    return streams
+
+
+def _hw_encode_ok(ffmpeg):
+    """True when the hardware H.264 encoder really produces output here."""
+    global _HW_ENCODE_OK
+    if _HW_ENCODE_OK is not None:
+        return _HW_ENCODE_OK
+    _HW_ENCODE_OK = False
+    try:
+        out = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30:duration=1",
+                "-c:v", "h264_mediacodec", "-b:v", "1M",
+                "-f", "null", "-",
+            ],
+            capture_output=True, timeout=30,
+        )
+        _HW_ENCODE_OK = out.returncode == 0
+    except Exception:  # noqa: BLE001
+        _HW_ENCODE_OK = False
+    return _HW_ENCODE_OK
+
+
+def _transcode_ladder(target_w):
+    """(video_kbps, maxrate_kbps, bufsize_kbit) for an output width."""
+    if target_w <= 854:
+        return 1800, 2160, 3600
+    if target_w <= 1280:
+        return 3000, 3600, 6000
+    return 6000, 7200, 12000
 
 
 class RangeRequestHandler(SimpleHTTPRequestHandler):
@@ -251,26 +348,39 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             urllib.parse.urlparse(self.path).query
         )
 
-    def _serve_transcode(self):
+    def _serve_transcode(self, forced_path=None):
         """Stream an H.264/AAC re-encode for devices whose MediaCodec
-        cannot decode the source (e.g. HEVC 10-bit on some phones).
-        Requested with ?tr=1[&start=<ms>]; live stream, no Range/seek
-        (start offset is baked into ffmpeg). Direct file serving above
-        stays the default and is unaffected."""
-        raw_path = self.path.split("?", 1)[0]
-        path = self.translate_path(raw_path)
+        cannot decode the source (e.g. HEVC Main10 on some phones).
+        Requested with ?tr=1[&start=<ms>][&w=<max width>]; live stream,
+        no Range/seek (start offset is baked into ffmpeg).
+
+        Smoothness measures (the old version capped everything at 720p,
+        kept only the first - often non-English - audio track, and
+        re-encoded in software at below-realtime speed):
+          * ALL audio tracks are mapped and re-encoded to stereo AAC
+            with their language tags preserved, plus text subtitles as
+            mov_text (bitmap subs are skipped, they cannot convert).
+          * Software decode (MediaCodec HW decode is broken for Main10
+            in this ffmpeg build - it refuses or spins without output;
+            both seen live). libx264 ultrafast/zerolatency encodes
+            fastest here (measured 2.2x realtime vs 1.5x for the
+            MediaCodec encoder, whose pipeline also skewed A/V sync),
+            so it goes first; MediaCodec is only a fallback attempt
+            if libx264 fails to produce output.
+          * Output is fragmented MP4 with a forced 2s GOP and VBV
+            rate control, so the player gets steady, seek-friendly
+            segments instead of bursts.
+          * Width is capped per device (?w=1280 phone / 1920 TV).
+        """
+        if forced_path:
+            path = forced_path
+        else:
+            raw_path = self.path.split("?", 1)[0]
+            path = self.translate_path(raw_path)
         if not os.path.isfile(path):
             self.send_error(404)
             return
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            for cand in (
-                "/data/data/com.termux/files/usr/bin/ffmpeg",
-                "/usr/bin/ffmpeg",
-            ):
-                if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                    ffmpeg = cand
-                    break
+        ffmpeg = _find_binary("ffmpeg")
         if not ffmpeg:
             body = (
                 b"Transcoding unavailable: install ffmpeg on the phone "
@@ -283,39 +393,218 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(body)
             return
+        params = self._query_params()
         start_ms = 0
-        raw_start = (self._query_params().get("start") or ["0"])[0]
+        raw_start = (params.get("start") or ["0"])[0]
         if str(raw_start).isdigit():
             start_ms = min(int(raw_start), 24 * 3600 * 1000)
-        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
-        if start_ms > 0:
-            cmd += ["-ss", f"{start_ms / 1000:.3f}"]
-        cmd += [
-            "-i", path,
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-vf", "scale='min(1280,iw)':-2",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "160k",
-            "-f", "matroska", "pipe:1",
-        ]
         try:
-            # ffmpeg's stderr (loglevel=error only) goes to the server log
-            # so transcode failures are diagnosable instead of silent.
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE
-            )
-        except OSError:
-            self.send_error(503)
-            return
-        try:
+            max_w = int((params.get("w") or ["1280"])[0])
+        except ValueError:
+            max_w = 1280
+        max_w = max(640, min(1920, max_w))
+        max_h = 1080 if max_w >= 1920 else 720
+
+        # --- Stream selection from the probe (all audio + text subs) ---
+        streams = _probe_media(path)
+        video_index = None
+        video_codec = ""
+        src_w = 0
+        audio_indexes = []
+        audio_langs = []
+        sub_indexes = []
+        sub_langs = []
+        if streams:
+            for st in streams:
+                ctype = st.get("codec_type")
+                if ctype == "video":
+                    disp = st.get("disposition") or {}
+                    if disp.get("attached_pic"):
+                        continue
+                    if video_index is None:
+                        video_index = st.get("index")
+                        video_codec = st.get("codec_name") or ""
+                        src_w = int(st.get("width") or 0)
+                elif ctype == "audio":
+                    audio_indexes.append(st.get("index"))
+                    audio_langs.append(
+                        (st.get("tags") or {}).get("language") or ""
+                    )
+                elif ctype == "subtitle" and st.get("codec_name") in _TEXT_SUB_CODECS:
+                    sub_indexes.append(st.get("index"))
+                    sub_langs.append(
+                        (st.get("tags") or {}).get("language") or ""
+                    )
+        target_w = min(src_w, max_w) if src_w else max_w
+        bitrate, maxrate, bufsize = _transcode_ladder(target_w)
+
+        maps = []
+        if video_index is not None:
+            maps += ["-map", "0:%d" % video_index]
+        else:
+            maps += ["-map", "0:v:0"]
+        if streams:
+            for idx in audio_indexes:
+                maps += ["-map", "0:%d" % idx]
+            for idx in sub_indexes:
+                maps += ["-map", "0:%d" % idx]
+        else:
+            maps += ["-map", "0:a?"]
+
+        def build(decoder, encoder):
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+            if start_ms > 0:
+                cmd += ["-ss", "%.3f" % (start_ms / 1000.0)]
+            if decoder:
+                cmd += ["-c:v", decoder]
+            # genpts: synthesise timestamps where the container lacks
+            # them (some MKV audio starts without PTS) - keeps audio
+            # and video locked instead of drifting apart.
+            cmd += ["-fflags", "+genpts", "-i", path]
+            cmd += maps
+            cmd += [
+                "-vf",
+                "scale=w='min(%d,iw)':h='min(%d,ih)':"
+                "force_original_aspect_ratio=decrease:"
+                "force_divisible_by=2,format=yuv420p" % (max_w, max_h),
+            ]
+            if encoder == "mediacodec":
+                cmd += [
+                    "-c:v", "h264_mediacodec",
+                    "-b:v", "%dk" % bitrate,
+                    "-maxrate", "%dk" % maxrate,
+                    "-bufsize", "%dk" % bufsize,
+                    "-profile:v", "100", "-level", "42",
+                    "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+                ]
+            else:
+                cmd += [
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast", "-tune", "zerolatency",
+                    "-crf", "21",
+                    "-maxrate", "%dk" % maxrate,
+                    "-bufsize", "%dk" % bufsize,
+                    "-force_key_frames", "expr:gte(t,n_forced*2)",
+                    "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+                ]
+            if audio_indexes or not streams:
+                cmd += [
+                    "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000",
+                ]
+                for pos, lang in enumerate(audio_langs):
+                    if lang:
+                        cmd += [
+                            "-metadata:s:a:%d" % pos,
+                            "language=%s" % lang,
+                        ]
+            if sub_indexes:
+                cmd += ["-c:s", "mov_text"]
+                for pos, lang in enumerate(sub_langs):
+                    if lang:
+                        cmd += [
+                            "-metadata:s:%d" % pos,
+                            "language=%s" % lang,
+                        ]
+            cmd += [
+                "-avoid_negative_ts", "1",
+                "-f", "mp4",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-frag_duration", "2000000",
+                "-min_frag_duration", "1000000",
+                "pipe:1",
+            ]
+            return cmd
+
+        # Attempt ladder: libx264 first (fastest + A/V sync), MediaCodec
+        # encoder only if libx264 somehow produces nothing. No hardware
+        # decode - see docstring (Main10 MediaCodec decode is broken in
+        # this ffmpeg build: refuses or spins forever).
+        attempts = [(None, "libx264"), (None, "mediacodec")]
+        seen = set()
+        ladder = []
+        for attempt in attempts:
+            if attempt not in seen:
+                seen.add(attempt)
+                ladder.append(attempt)
+
+        if self.command == "HEAD":
             self.send_response(200)
-            self.send_header("Content-Type", "video/x-matroska")
+            self.send_header("Content-Type", "video/mp4")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            if self.command != "HEAD":
-                self.copyfile(proc.stdout, self.wfile)
+            return
+
+        proc = None
+        first = b""
+        for decoder, encoder in ladder:
+            try:
+                # stderr inherits the server log (loglevel=error only) so
+                # transcode failures stay diagnosable, not silent.
+                proc = subprocess.Popen(build(decoder, encoder),
+                                        stdout=subprocess.PIPE)
+            except OSError:
+                proc = None
+                continue
+            first = b""
+            try:
+                # Bounded wait: a wedged encoder must trigger the next
+                # attempt, not hang the request forever. Raw os.read on
+                # the fd keeps select() meaningful (no buffered data).
+                ready, _w, _x = select.select(
+                    [proc.stdout.fileno()], [], [], 15.0
+                )
+                if ready:
+                    first = os.read(proc.stdout.fileno(), 256 * 1024)
+            except (OSError, ValueError):
+                first = b""
+            if first:
+                break
+            # This attempt produced nothing (e.g. decoder refused to
+            # open): clean up and try the next one.
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            proc = None
+        if proc is None:
+            self.send_error(503, "transcoding failed to start")
+            return
+        try:
+            # A vanished client must not pin the encoder forever (this
+            # caused a 25-minute runaway transcode): bound writes so a
+            # dead socket raises and ffmpeg is reaped in finally below.
+            # Fragments arrive every couple of seconds even when the
+            # phone encodes slower than realtime, so 30s is generous.
+            self.connection.settimeout(30)
+        except OSError:
+            pass
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                if first:
+                    self.wfile.write(first)
+                    self.wfile.flush()
+                while True:
+                    ready, _w, _x = select.select(
+                        [proc.stdout.fileno()], [], [], 60.0
+                    )
+                    if not ready:
+                        break  # encoder stalled; finally reaps it
+                    chunk = os.read(proc.stdout.fileno(), 256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # client went away - normal for channel surfing
         finally:
             try:
                 proc.stdout.close()
@@ -422,6 +711,11 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             # Metadata is ready but Transmission has not created the file
             # yet (or is mid-move from the incomplete folder).
             self._stream_not_ready()
+            return
+        if (self._query_params().get("tr") or [""])[0] == "1":
+            # Device cannot decode the source: transcode the stream file
+            # in place (same file the direct path above would serve).
+            self._serve_transcode(forced_path=path)
             return
 
         range_header = self.headers.get("Range", "")

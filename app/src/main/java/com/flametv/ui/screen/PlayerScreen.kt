@@ -56,10 +56,12 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import com.flametv.automation.DeviceRole
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.nextEpisodeAfter
@@ -124,7 +126,9 @@ private fun shouldAutoTranscode(error: PlaybackException, fileName: String, url:
     val looksLikeHardCodec = name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
         name.contains("10bit") || name.contains("10-bit") || name.contains("hi10") ||
         name.contains("av01") || name.contains(" av1") || name.contains(".av1") ||
-        name.contains("vp9") || name.contains("hdr10") || name.contains("dovi") || name.contains("dolby vision")
+        name.contains("vp9") || name.contains("vp09") || name.contains("hdr10") ||
+        name.contains("main10") || name.contains("hev1") || name.contains("hvc1") ||
+        name.contains("dovi") || name.contains("dolby vision")
     if (!looksLikeHardCodec) return false
     if (error.errorCode in 3001..3004) return true
     var cause: Throwable? = error
@@ -150,11 +154,14 @@ private fun shouldAutoTranscode(error: PlaybackException, fileName: String, url:
  * from :8100 are rewritten to :8000 (same host) for the transcoded
  * request. URLs already on :8000 (or any other port) pass through.
  */
-private fun compatibleStreamUrl(url: String, resumeMs: Long): String {
+private fun compatibleStreamUrl(url: String, resumeMs: Long, maxWidth: Int): String {
     val base = if (url.contains(":8100/")) url.replaceFirst(":8100/", ":8000/") else url
     val sep = if (base.contains("?")) "&" else "?"
     val start = if (resumeMs > 0) "&start=$resumeMs" else ""
-    return base + sep + "tr=1" + start
+    // Server scales the re-encode to fit this device: phones get a
+    // cheaper 720p encode (smoother, less phone/server load), TVs
+    // keep up to 1080p.
+    return base + sep + "tr=1&w=$maxWidth" + start
 }
 
 /** One selectable audio track in the language dropdown. */
@@ -234,11 +241,13 @@ fun PlayerScreen(
     // session so it only seeks once, not on every state change.
     var autoSkipDone by remember(item.id) { mutableStateOf(false) }
     val effectiveResumeMs = if (useTranscoded) 0L else initialResumeMs
-    val streamUrl = remember(item.url, useTranscoded, initialResumeMs) {
+    val isTelevisionDevice = remember(context) { DeviceRole.isTelevision(context) }
+    val transcodeMaxWidth = if (isTelevisionDevice) 1920 else 1280
+    val streamUrl = remember(item.url, useTranscoded, initialResumeMs, transcodeMaxWidth) {
         if (!useTranscoded) {
             item.url
         } else {
-            compatibleStreamUrl(item.url, initialResumeMs)
+            compatibleStreamUrl(item.url, initialResumeMs, transcodeMaxWidth)
         }
     }
     val containerFocus = remember { FocusRequester() }
@@ -369,6 +378,17 @@ fun PlayerScreen(
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setPrioritizeTimeOverSizeThresholds(true)
+                    .setBufferDurationsMs(
+                        if (useTranscoded) 30_000 else 15_000,
+                        if (useTranscoded) 120_000 else 60_000,
+                        if (useTranscoded) 3_000 else 1_500,
+                        if (useTranscoded) 8_000 else 3_000
+                    )
+                    .build()
+            )
             .build()
             .apply {
                 // Always prefer English audio (and English text when
@@ -385,9 +405,9 @@ fun PlayerScreen(
                 // MKV, MOV, WebM, AVI, TS/M2TS, MPG, WMV, FLV, 3GP, OGV,
                 // VOB and RMVB all play the same way.
                 if (useTranscoded) {
-                    // The server transcode always outputs Matroska, whatever
-                    // container the source file is - say so explicitly.
-                    mediaBuilder.setMimeType("video/x-matroska")
+                    // The server transcode always outputs fragmented MP4,
+                    // whatever container the source file is - say so.
+                    mediaBuilder.setMimeType(MimeTypes.VIDEO_MP4)
                 } else {
                     com.flametv.data.parser.TorrentFilenameParser
                         .mimeTypeForFile(item.fileName.ifBlank { item.url })
@@ -512,7 +532,7 @@ fun PlayerScreen(
                 // forced into the no-seek live transcode stream on a transient
                 // glitch, which caused freezing/restart. Manual "Play compatible
                 // stream" remains available on the error panel for real cases.
-                if (!transient && shouldAutoTranscode(error, item.fileName, item.url) && !useTranscoded) {
+                if (shouldAutoTranscode(error, item.fileName, item.url) && !useTranscoded) {
                     codecError = true
                     useTranscoded = true
                     playbackError = ""
@@ -569,7 +589,7 @@ fun PlayerScreen(
     LaunchedEffect(playbackError, codecError, useTranscoded) {
         if (playbackError.isNotBlank()) {
             val target = when {
-                !transient && codecError && !useTranscoded -> transcodeFocus
+                codecError && !useTranscoded -> transcodeFocus
                 useTranscoded -> originalFocus
                 else -> retryFocus
             }
@@ -828,10 +848,11 @@ fun PlayerScreen(
                         }
                     }
                 ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-                if (!transient && codecError && !useTranscoded) {
+                if (codecError && !useTranscoded) {
                     Text(
                         "This device's video decoder can't play this file's codec. " +
-                            "The compatible stream re-encodes it on the phone server as H.264 (up to 720p, no seeking).",
+                            "The compatible stream re-encodes it on the phone server as H.264 " +
+                            "(scaled to fit this device, no seeking).",
                         color = Color(0xFFB3B3B3), fontSize = 13.sp,
                         modifier = Modifier.padding(top = 12.dp)
                     )
