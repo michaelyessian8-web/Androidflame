@@ -343,6 +343,15 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
 
     # -- Compatible-stream transcoding (phone decoder fallback) -------------
+    def setup(self):
+        super().setup()
+        try:
+            # Disable Nagle: segment/fragment writes go out immediately
+            # instead of waiting ~40ms coalescing delays.
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
     def _query_params(self):
         return urllib.parse.parse_qs(
             urllib.parse.urlparse(self.path).query
