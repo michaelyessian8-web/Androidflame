@@ -124,7 +124,10 @@ object StreamClient {
         season: Int? = null,
         episode: Int? = null,
         /** User-pasted magnet / .torrent URL, when the caller has one. */
-        magnet: String? = null
+        magnet: String? = null,
+        /** Existing host torrent hash (incomplete library title): attaches
+         *  playback to that download instead of resolving a new source. */
+        hash: String? = null
     ): StreamStatus {
         val payload = JSONObject()
             .put("title", title)
@@ -134,6 +137,7 @@ object StreamClient {
         season?.let { payload.put("season", it) }
         episode?.let { payload.put("episode", it) }
         magnet?.takeIf { it.isNotBlank() }?.let { payload.put("magnet", it) }
+        hash?.takeIf { it.isNotBlank() }?.let { payload.put("hash", it) }
         val url = base(settings).newBuilder()
             .addPathSegment("stream").addPathSegment("start").build()
         return execute(request(settings, url, payload.toString()), 90)

@@ -575,6 +575,22 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             if self._require_auth():
                 self._privacy_status()
             return
+        if self.path.split("?", 1)[0].rstrip("/") == "/library/torrents":
+            if self._require_auth():
+                if _streams is None:
+                    self._send_json(
+                        {"ok": False, "torrents": [],
+                         "detail": "streaming module (flametv_streams.py) is missing"},
+                        503,
+                    )
+                else:
+                    try:
+                        self._send_json(_streams.library_torrents())
+                    except Exception as error:  # noqa: BLE001
+                        self._send_json(
+                            {"ok": False, "torrents": [], "detail": str(error)}, 500
+                        )
+            return
         if self.path.split("?", 1)[0].startswith("/stream/"):
             if self._require_auth():
                 self._do_stream_get()

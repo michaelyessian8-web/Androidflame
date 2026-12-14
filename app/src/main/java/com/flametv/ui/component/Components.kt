@@ -161,6 +161,16 @@ fun PosterCard(
                         modifier = Modifier.align(Alignment.Center).padding(10.dp)
                     )
                 }
+                if (item.incomplete) {
+                    Text(
+                        "▼ ${(item.downloadPercent * 100).toInt()}%",
+                        color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .background(Color(0xFFE50914), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
             }
         }
         Text(

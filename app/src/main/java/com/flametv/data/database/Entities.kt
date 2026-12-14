@@ -43,7 +43,15 @@ data class MediaItemEntity(
     val durationMs: Long = 0L,
     val lastPlayedAt: Long = 0L,
 
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+
+    // Host-download state for incomplete (still downloading) titles that are
+    // shown in the library so they can be streamed before they finish.
+    val incomplete: Boolean = false,
+    /** Transmission info-hash of the in-progress torrent (incomplete titles). */
+    val streamHash: String = "",
+    /** Host-side download progress 0..1 for incomplete titles. */
+    val downloadPercent: Float = 0f
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f

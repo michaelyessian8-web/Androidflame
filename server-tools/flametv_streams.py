@@ -509,12 +509,113 @@ def _add_arguments(link, download_dir):
     return arguments
 
 
+def _start_existing(request, cfg, trans, existing):
+    """Stream a torrent already in Transmission (a library title).
+
+    Used for incomplete library downloads: attaches to the existing
+    download in place (external - never removed/deleted on stop).
+    """
+    torrent_hash = existing.get("hashString") or str(request.get("hash") or "")
+    title = str(request.get("title") or existing.get("name") or "Untitled").strip()
+    try:
+        trans._post({
+            "method": "torrent-set",
+            "arguments": {
+                "ids": [torrent_hash],
+                "sequential_download": True,
+                "sequentialDownload": True,
+            },
+        })
+    except Exception:  # noqa: BLE001 - sequential is a nicety, not required
+        pass
+    dirs = _session_dirs(trans)
+    download_dir = existing.get("downloadDir") or ""
+    state = {
+        "id": _sid(),
+        "hash": torrent_hash,
+        "title": title,
+        "tmdbId": request.get("tmdbId"),
+        "mediaType": str(request.get("mediaType") or "movie"),
+        "year": request.get("year"),
+        "season": request.get("season"),
+        "episode": request.get("episode"),
+        "dir": download_dir,
+        "fileRoot": download_dir,
+        "external": True,
+        "incompleteDir": dirs["incompleteDir"],
+        "renamePartial": dirs["renamePartial"],
+        "file": "",
+        "rel": "",
+        "fileIndex": -1,
+        "size": 0,
+        "created": time.time(),
+        "lastAccess": time.time(),
+        "state": "downloading",
+        "detail": "streaming existing library download",
+    }
+    _save(state)
+    torrent = _torrent(trans, torrent_hash) or existing
+    if torrent:
+        state = _refresh_file_choice(state, torrent, trans)
+    return _describe(state, _safe_torrent(cfg, state))
+
+
+def library_torrents():
+    """Every Transmission torrent for the app library (complete + partial).
+
+    Complete titles also arrive via the folder crawl; in-progress entries
+    carry their hash so the app can show them as selectable streamable
+    titles and attach playback to the existing download.
+    """
+    with _lock:
+        cfg = _cfg()
+        trans = _transmission(cfg)
+        try:
+            response = trans._post({
+                "method": "torrent-get",
+                "arguments": {"fields": list(_FIELDS)},
+            })
+        except Exception as error:  # noqa: BLE001
+            return {"ok": False, "torrents": [], "detail": str(error)}
+        out = []
+        for tr in (response.get("arguments") or {}).get("torrents") or []:
+            index, rel, size = _pick_file(tr)
+            if index < 0:
+                continue
+            tokens = set(dr.normalize(rel or tr.get("name") or "").split())
+            if tokens & {"camrip", "hdcam", "hdts", "telesync", "telecine"}:
+                continue
+            pct = float(tr.get("percentDone") or 0)
+            out.append({
+                "id": tr.get("id"),
+                "hash": tr.get("hashString") or "",
+                "name": tr.get("name") or "",
+                "file": rel,
+                "size": int(size or tr.get("totalSize") or 0),
+                "percent": round(pct, 4),
+                "complete": pct >= 1.0,
+                "status": int(tr.get("status") or 0),
+            })
+        return {"ok": True, "torrents": out}
+
+
 def start(request):
     """Resolve + add a streaming torrent. Returns a status payload."""
     with _lock:
         cfg = _cfg()
         title = str(request.get("title") or "Untitled").strip()
         media_type = str(request.get("mediaType") or "movie")
+        # Library title already downloading/present on the host: attach to
+        # that exact torrent instead of resolving a new source.
+        wanted_hash = str(request.get("hash") or "").strip()
+        if wanted_hash:
+            trans = _transmission(cfg)
+            try:
+                existing = _torrent(trans, wanted_hash)
+            except Exception:  # noqa: BLE001
+                existing = None
+            if existing:
+                return _start_existing(request, cfg, trans, existing)
         # Reuse an in-flight stream of the same title instead of duplicating.
         for state in _all_states():
             if (

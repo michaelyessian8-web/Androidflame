@@ -69,10 +69,16 @@ fun DetailsScreen(
         return
     }
 
+    // Incomplete (still downloading) titles stream in place from the host
+    // download instead of opening the regular player route.
+    val playHandler: (MediaItemEntity, Boolean) -> Unit = { ep, restart ->
+        if (ep.incomplete) viewModel.streamLibraryTitle(ep) else onPlay(ep, restart)
+    }
+
     if (!start.isTv) {
-        MovieDetails(item = start, onPlay = { restart -> onPlay(start, restart) })
+        MovieDetails(item = start, onPlay = { restart -> playHandler(start, restart) })
     } else {
-        TvShowDetails(viewModel = viewModel, start = start, onPlay = onPlay)
+        TvShowDetails(viewModel = viewModel, start = start, onPlay = playHandler)
     }
 }
 
@@ -112,6 +118,8 @@ private fun MovieDetails(item: MediaItemEntity, onPlay: (Boolean) -> Unit) {
                     ) {
                         Text(
                             when {
+                                item.incomplete ->
+                                    "▶  Stream now · ${(item.downloadPercent * 100).toInt()}% downloaded"
                                 item.isInProgress && item.durationMs > 0 ->
                                     "▶  Resume · ${formatWatchTime(item.durationMs - item.positionMs)} left"
                                 item.isInProgress -> "▶  Resume · ${formatWatchTime(item.positionMs)}"
@@ -202,6 +210,9 @@ private fun TvShowDetails(
                         ) {
                             Text(
                                 when {
+                                    continueTarget.incomplete ->
+                                        "▶  Stream S${continueTarget.season ?: 0}E${continueTarget.episode ?: 0}" +
+                                            " · ${(continueTarget.downloadPercent * 100).toInt()}% downloaded"
                                     resumeEpisode != null && resumeEpisode.id == continueTarget.id &&
                                         resumeEpisode.durationMs > 0 ->
                                         "▶  Resume S${continueTarget.season ?: 0}E${continueTarget.episode ?: 0}" +

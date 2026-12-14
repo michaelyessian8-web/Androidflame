@@ -59,6 +59,18 @@ object TorrentFilenameParser {
         return VIDEO_EXTENSIONS.any { lower.endsWith(it) }
     }
 
+    /**
+     * CAM-quality rips (camrip/hdcam/hdts/telesync/telecine) never enter the
+     * library: hidden until a proper source replaces them.
+     */
+    fun isCamRelease(name: String): Boolean {
+        val lower = name.lowercase()
+        if (lower.contains("cam rip")) return true
+        return lower.split(Regex("[^a-z0-9]+")).any {
+            it in setOf("camrip", "hdcam", "hdts", "telesync", "telecine")
+        }
+    }
+
     /** MIME type for a video file name or URL (query string ignored), or null. */
     fun mimeTypeForFile(name: String): String? {
         val clean = name.substringBefore('?').lowercase()

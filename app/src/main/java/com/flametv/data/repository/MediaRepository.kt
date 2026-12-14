@@ -5,7 +5,12 @@ import com.flametv.data.database.MediaItemEntity
 import com.flametv.data.network.PrivateHosts
 import com.flametv.data.network.TmdbClient
 import com.flametv.data.network.VirtualFolderCrawler
+import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 import com.flametv.data.parser.TorrentFilenameParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -69,7 +74,7 @@ class MediaRepository(private val dao: MediaItemDao) {
         onProgress("Found ${discovered.size} video file(s). Indexing…")
 
         val now = System.currentTimeMillis()
-        val items = discovered.map { file ->
+        val completeItems = discovered.map { file ->
             val parsed = TorrentFilenameParser.parse(file.fileName)
             val existing = dao.getByUrl(file.url)
             MediaItemEntity(
@@ -96,6 +101,12 @@ class MediaRepository(private val dao: MediaItemDao) {
                 addedAt = existing?.addedAt ?: now
             )
         }
+        // In-progress host downloads are library titles too: show them (not
+        // just completed ones) so they can be selected and streamed early.
+        val incompleteItems = fetchIncompleteItems(
+            serverUrl.trim().trimEnd('/'), username, password, completeItems, now
+        )
+        val items = completeItems + incompleteItems
         if (items.isNotEmpty()) dao.insertAll(items)
         if (items.isNotEmpty()) dao.deleteMissing(items.map { it.url })
 
@@ -108,6 +119,83 @@ class MediaRepository(private val dao: MediaItemDao) {
         }
         items.size
     }
+
+    /**
+     * Fetches the host's torrent list (`/library/torrents`) and turns every
+     * still-downloading, streamable title into a library row marked
+     * incomplete. Completed torrents are skipped (the folder crawl already
+     * yields them), as are CAM releases and titles whose completed file is
+     * already discovered.
+     */
+    private suspend fun fetchIncompleteItems(
+        baseUrl: String,
+        username: String,
+        password: String,
+        completeItems: List<MediaItemEntity>,
+        now: Long
+    ): List<MediaItemEntity> = runCatching {
+        val url = "$baseUrl/library/torrents".toHttpUrlOrNull() ?: return emptyList()
+        val builder = Request.Builder().url(url)
+        if (username.isNotBlank() && PrivateHosts.credentialsAllowed(url)) {
+            builder.header("Authorization", Credentials.basic(username, password))
+        }
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+            .newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val arr = JSONObject(resp.body?.string().orEmpty())
+                    .optJSONArray("torrents") ?: return emptyList()
+                val out = mutableListOf<MediaItemEntity>()
+                for (i in 0 until arr.length()) {
+                    val t = arr.optJSONObject(i) ?: continue
+                    if (t.optBoolean("complete")) continue
+                    val hash = t.optString("hash")
+                    if (hash.isBlank()) continue
+                    val file = t.optString("file").ifBlank { t.optString("name") }
+                    val fileName = file.substringAfterLast('/')
+                    if (fileName.isBlank() || TorrentFilenameParser.isCamRelease(fileName)) {
+                        continue
+                    }
+                    val parsed = TorrentFilenameParser.parse(fileName)
+                    val alreadyComplete = completeItems.any { c ->
+                        c.title.equals(parsed.title, ignoreCase = true) &&
+                            c.year == parsed.year && c.season == parsed.season &&
+                            c.episode == parsed.episode
+                    }
+                    if (alreadyComplete) continue
+                    val streamUrl = "stream://$hash"
+                    val existing = dao.getByUrl(streamUrl)
+                    out.add(
+                        MediaItemEntity(
+                            id = existing?.id ?: 0,
+                            url = streamUrl,
+                            fileName = fileName,
+                            title = parsed.title,
+                            year = existing?.year ?: parsed.year,
+                            season = parsed.season,
+                            episode = parsed.episode,
+                            isTv = parsed.isTv,
+                            tmdbId = existing?.tmdbId,
+                            overview = existing?.overview ?: "",
+                            posterUrl = existing?.posterUrl ?: "",
+                            backdropUrl = existing?.backdropUrl ?: "",
+                            rating = existing?.rating ?: 0f,
+                            episodeTitle = existing?.episodeTitle ?: "",
+                            episodeOverview = existing?.episodeOverview ?: "",
+                            episodeStillUrl = existing?.episodeStillUrl ?: "",
+                            addedAt = existing?.addedAt ?: now,
+                            incomplete = true,
+                            streamHash = hash,
+                            downloadPercent = t.optDouble("percent", 0.0).toFloat()
+                                .coerceIn(0f, 1f)
+                        )
+                    )
+                }
+                out
+            }
+    }.getOrDefault(emptyList())
 
     private suspend fun enrichWithTmdb(
         items: List<MediaItemEntity>,

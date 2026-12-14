@@ -443,25 +443,73 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun playNow(item: TmdbItem, mediaType: String) {
         val title = item.displayTitle
         if (title.isBlank() || item.id == 0) return
+        val year = (item.releaseDate ?: item.firstAirDate)?.take(4)?.toIntOrNull()
+        beginStream(
+            title = title,
+            tmdbId = item.id,
+            mediaType = mediaType,
+            year = year,
+            season = null,
+            episode = null,
+            hash = null,
+            posterUrl = item.posterUrl(),
+            overview = item.overview
+        )
+    }
+
+    /**
+     * Streams an in-progress library download in place: the host attaches
+     * to the existing torrent (by hash) instead of fetching a second copy.
+     * Used for incomplete titles shown in the library.
+     */
+    fun streamLibraryTitle(item: MediaItemEntity) {
+        val title = item.title.ifBlank { item.fileName.substringBeforeLast('.') }
+        if (title.isBlank()) return
+        beginStream(
+            title = title,
+            tmdbId = item.tmdbId ?: 0,
+            mediaType = if (item.isTv) "tv" else "movie",
+            year = item.year,
+            season = item.season,
+            episode = item.episode,
+            hash = item.streamHash.ifBlank { null },
+            posterUrl = item.posterUrl,
+            overview = item.overview
+        )
+    }
+
+    private fun beginStream(
+        title: String,
+        tmdbId: Int,
+        mediaType: String,
+        year: Int?,
+        season: Int?,
+        episode: Int?,
+        hash: String?,
+        posterUrl: String,
+        overview: String
+    ) {
         _streamMessage.value = ""
         _streamPlayback.value = null
         _streamStatus.value = StreamStatus(
             title = title,
             state = "starting",
-            detail = "Finding a source…"
+            detail = if (hash != null) "Connecting to the existing download…"
+            else "Finding a source…"
         )
         streamJob?.cancel()
         streamJob = viewModelScope.launch(Dispatchers.IO) {
             val settings = preferences.settings.first()
             try {
-                val year = (item.releaseDate ?: item.firstAirDate)
-                    ?.take(4)?.toIntOrNull()
                 var status = StreamClient.start(
                     settings = settings,
                     title = title,
-                    tmdbId = item.id,
+                    tmdbId = tmdbId,
                     mediaType = mediaType,
-                    year = year
+                    year = year,
+                    season = season,
+                    episode = episode,
+                    hash = hash
                 )
                 _streamStatus.value = status
                 while (isActive && status.id.isNotBlank() &&
@@ -477,15 +525,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         title = status.title.ifBlank { title },
                         url = StreamClient.absoluteUrl(settings, status.path),
                         fileName = status.path.substringAfterLast('/'),
-                        posterUrl = item.posterUrl(),
-                        overview = item.overview,
-                        tmdbId = item.id,
+                        posterUrl = posterUrl,
+                        overview = overview,
+                        tmdbId = tmdbId,
                         mediaType = mediaType,
                         sizeBytes = status.size
                     )
                 } else if (status.failed) {
                     _streamMessage.value = status.detail.ifBlank {
-                        "No streamable source found for “$title”."
+                        "No streamable source found for \u201c$title\u201d."
                     }
                 }
             } catch (e: CancellationException) {
