@@ -129,10 +129,17 @@ data class TmdbItem(
     @SerializedName("first_air_date") val firstAirDate: String? = null
 ) {
     val displayTitle: String get() = title ?: name ?: originalTitle ?: originalName ?: ""
-    fun posterUrl(size: String = "w500"): String =
-        posterPath?.let { "https://image.tmdb.org/t/p/$size$it" } ?: ""
-    fun backdropUrl(size: String = "w1280"): String =
-        backdropPath?.let { "https://image.tmdb.org/t/p/$size$it" } ?: ""
+    fun posterUrl(size: String = "w500"): String = when {
+        posterPath.isNullOrBlank() -> ""
+        // Keyless providers (YTS/TVMaze) supply absolute poster URLs.
+        posterPath.startsWith("http://") || posterPath.startsWith("https://") -> posterPath
+        else -> "https://image.tmdb.org/t/p/$size$posterPath"
+    }
+    fun backdropUrl(size: String = "w1280"): String = when {
+        backdropPath.isNullOrBlank() -> ""
+        backdropPath.startsWith("http://") || backdropPath.startsWith("https://") -> backdropPath
+        else -> "https://image.tmdb.org/t/p/$size$backdropPath"
+    }
 }
 
 data class TmdbSeason(

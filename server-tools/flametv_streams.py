@@ -207,7 +207,10 @@ def _find_link(request, cfg):
             "no torrent source configured; add rss_feeds or json_api_sources "
             "in ~/flametv-automation.json, or paste a magnet"
         ), False
-    return "", "no source matched this title closely enough (yet)", False
+    return "", (
+        "no non-CAM English source matched this title closely enough (yet) "
+        "- waiting for a proper release"
+    ), False
 
 
 # --------------------------------------------------------------------------
@@ -231,23 +234,41 @@ def _torrent(trans, torrent_hash):
     return torrents[0] if torrents else None
 
 
+_ENGLISH_TOKENS = {"eng", "english"}
+_NON_ENGLISH_TOKENS = {
+    "ita", "italian", "fre", "french", "ger", "german", "rus", "russian",
+    "spa", "spanish", "kor", "korean", "hin", "hindi", "jpn", "japanese",
+}
+
+
 def _pick_file(torrent):
-    """Largest video file, else largest file. Returns (index, relname, size)."""
+    """Best video file: English-tagged first, then untagged, then largest.
+
+    Returns (index, relname, size). Sample clips and non-English-only
+    files are demoted so a pack streams the right episode/file.
+    """
     files = torrent.get("files") or []
     best = (-1, None, 0)
+    best_rank = None
     for index, entry in enumerate(files):
         name = entry.get("name") or ""
         length = int(entry.get("length") or 0)
         if length <= 0:
             continue
-        is_video = name.lower().endswith(VIDEO_EXT)
-        # Prefer video; among non-video, only fall back if nothing is video.
-        rank = (1 if is_video else 0, length)
-        if best[1] is None:
-            best = (index, name, length)
-            best_rank = rank
+        tokens = set(dr.normalize(name).split())
+        if "sample" in tokens:
             continue
-        if rank > best_rank:
+        is_video = name.lower().endswith(VIDEO_EXT)
+        if tokens & _ENGLISH_TOKENS:
+            lang_rank = 2
+        elif tokens & _NON_ENGLISH_TOKENS:
+            lang_rank = 0
+        else:
+            lang_rank = 1
+        # Prefer video; among videos prefer ENG-tagged, then untagged,
+        # then non-English-only; size breaks ties.
+        rank = (1 if is_video else 0, lang_rank if is_video else 0, length)
+        if best_rank is None or rank > best_rank:
             best = (index, name, length)
             best_rank = rank
     if best[0] < 0:

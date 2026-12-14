@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,6 +53,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -63,6 +66,7 @@ import com.flametv.ui.nextEpisodeAfter
 import com.flametv.ui.tvActivate
 import okhttp3.Credentials
 import okhttp3.Interceptor
+import java.util.Locale
 import okhttp3.OkHttpClient
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -153,11 +157,28 @@ private fun compatibleStreamUrl(url: String, resumeMs: Long): String {
     return base + sep + "tr=1" + start
 }
 
+/** One selectable audio track in the language dropdown. */
+private data class AudioTrackOption(
+    val index: Int,
+    val label: String,
+    val language: String,
+    val selected: Boolean
+)
+
+/** "English (2)" style label for a track with an ISO language tag. */
+private fun audioTrackLabel(language: String?, displayNumber: Int): String {
+    val name = language?.takeIf { it.isNotBlank() }?.let { tag ->
+        runCatching { Locale.forLanguageTag(tag).getDisplayLanguage(Locale.ENGLISH) }
+            .getOrNull()?.takeIf { it.isNotBlank() && it != tag } ?: tag
+    }
+    return if (name.isNullOrBlank()) "Track $displayNumber" else "$name ($displayNumber)"
+}
+
 /**
  * Full-screen Media3/ExoPlayer streaming straight from the LAN HTTP/WebDAV URL.
  * HTTP Range requests give instant seeking; video bytes are never cached on the Onn box.
  *
- * D-pad: Left/Right = seek -/+10s, Up = cycle audio track, Down = cycle subtitles/off,
+ * D-pad: Left/Right = seek -/+10s, Up = audio-language dropdown, Down = cycle subtitles/off,
  *        Center (via on-screen controller) = play/pause, VolumeUp/Down = volume.
  * Touch: swipe up/down on the left half = brightness, on the right half = volume.
  * The screen is kept awake (FLAG_KEEP_SCREEN_ON) while this screen is open.
@@ -223,6 +244,17 @@ fun PlayerScreen(
     val nextFocus = remember { FocusRequester() }
     var audioChoice by remember(item.id) { mutableIntStateOf(-1) }
     var textChoice by remember(item.id) { mutableIntStateOf(-1) }
+    // Audio-language dropdown: options rebuilt from onTracksChanged. English
+    // is forced once when a multi-language track list appears (the player
+    // also starts with English as preferred language), then the dropdown
+    // lets the viewer override it.
+    var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
+    var showAudioMenu by remember(item.id) { mutableStateOf(false) }
+    var englishForced by remember(item.id) { mutableStateOf(false) }
+    val audioTrackRefs = remember(item.id) { mutableListOf<Pair<Tracks.Group, Int>>() }
+    val retryFocus = remember { FocusRequester() }
+    val transcodeFocus = remember { FocusRequester() }
+    val originalFocus = remember { FocusRequester() }
 
     // Keep the screen awake while the player is open; restore the
     // system brightness override when leaving.
@@ -336,6 +368,15 @@ fun PlayerScreen(
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
+            // Always prefer English audio (and English text when subtitles
+            // are enabled) for multi-language files - many rips put Italian
+            // or another language first, which used to play by default.
+            .setTrackSelectionParameters(
+                TrackSelectionParameters.Builder(context)
+                    .setPreferredAudioLanguage("en")
+                    .setPreferredTextLanguage("en")
+                    .build()
+            )
             .build()
             .apply {
                 val mediaBuilder = MediaItem.Builder().setUri(streamUrl)
@@ -377,9 +418,60 @@ fun PlayerScreen(
             }
     }
 
+    /** Selects flattened audio track [flatIndex] (dropdown choice). */
+    fun selectAudioTrack(flatIndex: Int, announce: Boolean = true) {
+        val (group, idx) = audioTrackRefs.getOrNull(flatIndex) ?: return
+        player.trackSelectionParameters = TrackSelectionParameters.Builder(context)
+            .setPreferredAudioLanguage("en")
+            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(idx)))
+            .build()
+        audioChoice = flatIndex
+        if (announce) {
+            val label = audioOptions.getOrNull(flatIndex)?.label ?: "Track ${flatIndex + 1}"
+            hint = "Audio: $label"
+        }
+    }
+
     DisposableEffect(player, effectiveResumeMs) {
         var resumeSeekDone = false
         val listener = object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                audioTrackRefs.clear()
+                val opts = mutableListOf<AudioTrackOption>()
+                for (group in tracks.groups) {
+                    if (group.type != C.TRACK_TYPE_AUDIO) continue
+                    for (i in 0 until group.length) {
+                        val fmt = group.getTrackFormat(i)
+                        audioTrackRefs.add(group to i)
+                        val flat = opts.size
+                        opts.add(
+                            AudioTrackOption(
+                                index = flat,
+                                label = audioTrackLabel(fmt.language, flat + 1),
+                                language = fmt.language.orEmpty(),
+                                selected = group.isTrackSelected(i)
+                            )
+                        )
+                    }
+                }
+                audioOptions = opts
+                // Multi-language file: always land on English first. Runs
+                // once; a later manual dropdown choice is never overridden.
+                if (opts.size > 1 && !englishForced) {
+                    val engIndex = opts.indexOfFirst {
+                        it.language.equals("en", true) ||
+                            it.language.equals("eng", true) ||
+                            it.label.startsWith("English", true)
+                    }
+                    if (engIndex >= 0) {
+                        englishForced = true
+                        if (!opts[engIndex].selected) {
+                            selectAudioTrack(engIndex, announce = false)
+                        }
+                    }
+                }
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
                     playbackError = ""
@@ -470,6 +562,21 @@ fun PlayerScreen(
     }
     LaunchedEffect(Unit) { runCatching { containerFocus.requestFocus() } }
 
+    // When the error panel appears, move remote focus onto its buttons.
+    // Without this, focus stays on the video surface (which swallows
+    // D-pad keys), so the transcode/retry buttons could not be reached
+    // from a TV remote.
+    LaunchedEffect(playbackError, codecError, useTranscoded) {
+        if (playbackError.isNotBlank()) {
+            val target = when {
+                !transient && codecError && !useTranscoded -> transcodeFocus
+                useTranscoded -> originalFocus
+                else -> retryFocus
+            }
+            runCatching { target.requestFocus() }
+        }
+    }
+
     fun cycleTrack(type: Int, currentChoice: Int): Int {
         val options = mutableListOf<Pair<Tracks.Group, Int>>()
         for (group in player.currentTracks.groups) {
@@ -497,7 +604,12 @@ fun PlayerScreen(
         Modifier.fillMaxSize().background(Color.Black)
             .focusRequester(containerFocus)
             .onKeyEvent { event ->
-                when (event.key) {
+                // While the error panel or the audio dropdown is up, let
+                // key events go to the focused button/menu item instead of
+                // seeking/cycling underneath them.
+                if (playbackError.isNotBlank() || showAudioMenu) {
+                    false
+                } else when (event.key) {
                     Key.DirectionLeft -> {
                         player.seekBack(); hint = "-10s"; true
                     }
@@ -505,7 +617,15 @@ fun PlayerScreen(
                         player.seekForward(); hint = "+10s"; true
                     }
                     Key.DirectionUp -> {
-                        audioChoice = cycleTrack(C.TRACK_TYPE_AUDIO, audioChoice); true
+                        // Audio language dropdown (cycling never worked
+                        // reliably through the video surface, so Up now
+                        // opens the menu instead).
+                        if (audioOptions.size > 1) {
+                            showAudioMenu = true
+                        } else {
+                            hint = "Only one audio track"
+                        }
+                        true
                     }
                     Key.DirectionDown -> {
                         textChoice = cycleTrack(C.TRACK_TYPE_TEXT, textChoice); true
@@ -535,8 +655,15 @@ fun PlayerScreen(
             // Re-bind whenever the player instance is recreated (direct ->
             // transcoded switch): factory runs once, so without this the
             // view keeps the released player - audio plays, video surface
-            // stays black.
-            update = { view -> view.player = player },
+            // stays black. While an error panel is shown the controller is
+            // hidden and the surface unfocusable so remote focus can land
+            // on the panel buttons.
+            update = { view ->
+                view.player = player
+                val panelOpen = playbackError.isNotBlank()
+                view.useController = !panelOpen
+                view.isFocusable = !panelOpen
+            },
             modifier = Modifier.fillMaxSize()
                 .pointerInput(Unit) {
                     // Left half: swipe up/down = brightness. Right half: volume.
@@ -560,6 +687,46 @@ fun PlayerScreen(
                     )
                 }
         )
+
+        // Audio-language dropdown, shown whenever the file has more than one
+        // audio track. D-pad Up opens it on TV; tap opens it on the phone.
+        // English is already preselected (see onTracksChanged / preferred
+        // language), this only overrides it.
+        if (audioOptions.size > 1 && playbackError.isBlank()) {
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(16.dp)
+            ) {
+                Button(
+                    onClick = { showAudioMenu = true },
+                    shape = RoundedCornerShape(20.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.Black.copy(alpha = 0.65f),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.tvActivate { showAudioMenu = true }
+                ) {
+                    val current = audioOptions.firstOrNull { it.selected }?.label
+                        ?: "Audio"
+                    Text("🌐 $current ▾", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                DropdownMenu(
+                    expanded = showAudioMenu,
+                    onDismissRequest = { showAudioMenu = false }
+                ) {
+                    audioOptions.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Text((if (option.selected) "✓ " else "") + option.label)
+                            },
+                            onClick = {
+                                selectAudioTrack(option.index)
+                                showAudioMenu = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
 
         if (hint.isNotBlank()) {
             Text(
@@ -629,7 +796,7 @@ fun PlayerScreen(
                     },
                     shape = RoundedCornerShape(8),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
-                    modifier = Modifier.padding(top = 16.dp).tvActivate {
+                    modifier = Modifier.padding(top = 16.dp).focusRequester(retryFocus).tvActivate {
                         playbackError = ""
                         runCatching {
                             player.seekToDefaultPosition()
@@ -652,7 +819,7 @@ fun PlayerScreen(
                         },
                         shape = RoundedCornerShape(8),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                        modifier = Modifier.padding(top = 12.dp).tvActivate {
+                        modifier = Modifier.padding(top = 12.dp).focusRequester(transcodeFocus).tvActivate {
                             useTranscoded = true
                             codecError = false
                             playbackError = ""
@@ -673,7 +840,7 @@ fun PlayerScreen(
                         },
                         shape = RoundedCornerShape(8),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                        modifier = Modifier.padding(top = 12.dp).tvActivate {
+                        modifier = Modifier.padding(top = 12.dp).focusRequester(originalFocus).tvActivate {
                             useTranscoded = false
                             codecError = false
                             playbackError = ""

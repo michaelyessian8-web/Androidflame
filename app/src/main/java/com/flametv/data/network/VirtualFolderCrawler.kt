@@ -51,7 +51,8 @@ class VirtualFolderCrawler(
                 if (!absolute.startsWith(root)) continue
                 val decoded = URLDecoder.decode(absolute.substringAfterLast('/'), "UTF-8")
                 when {
-                    TorrentFilenameParser.isVideoFile(decoded) -> videos[absolute] = decoded
+                    TorrentFilenameParser.isVideoFile(decoded) && !isCamRelease(decoded) ->
+                        videos[absolute] = decoded
                     TorrentFilenameParser.isSubtitleFile(decoded) ->
                         subtitles[absolute.substringBeforeLast('.')] = absolute
                     absolute.endsWith("/") -> queue.add(absolute)
@@ -68,6 +69,17 @@ class VirtualFolderCrawler(
                 subtitleUrl = subtitles[url.substringBeforeLast('.')]
             )
         }
+    }
+
+    /**
+     * CAM-quality rips (camrip/hdcam/hdts/telesync/telecine) never enter the
+     * library: they stay hidden until a proper source replaces them.
+     */
+    private fun isCamRelease(fileName: String): Boolean {
+        val tokens = fileName.lowercase().split(Regex("[^a-z0-9]+")).toSet()
+        return tokens.any {
+            it in setOf("camrip", "hdcam", "hdts", "telesync", "telecine")
+        } || fileName.lowercase().contains("cam rip")
     }
 
     private fun fetchLinks(url: String): List<String> {

@@ -310,6 +310,28 @@ def score_entry(entry, request):
             return -1
         base = int(60 * ratio)
 
+    # Quality + language gates (tokens exclude the wanted title itself so a
+    # film literally named e.g. "Cam" is not rejected):
+    # - CAM/TS rips are never acceptable: reject outright so the caller
+    #   keeps waiting for a real source instead of storing a cam.
+    # - English only: a release that advertises only non-English audio
+    #   (ITA/FRE/...) with no ENG track is rejected; MULTI releases that
+    #   include ENG are boosted. Releases with no language token pass.
+    release_tokens = set(haystack.split()) - set(wanted.split())
+    if release_tokens & {"camrip", "hdcam", "hdts", "telesync", "telecine"} or "cam rip" in haystack:
+        return -1
+    _english = {"eng", "english"}
+    _non_english = {
+        "ita", "italian", "fre", "french", "ger", "german", "rus", "russian",
+        "spa", "spanish", "kor", "korean", "hin", "hindi", "jpn", "japanese",
+        "chi", "chinese", "dut", "dutch", "por", "portuguese", "ara", "arabic",
+        "tur", "turkish", "pol", "polish",
+    }
+    if release_tokens & _english:
+        base += 15 if release_tokens & _non_english else 10
+    elif release_tokens & _non_english:
+        return -1
+
     media_type = (request.get("mediaType") or "movie").lower()
     year = request.get("year")
     if isinstance(year, int):

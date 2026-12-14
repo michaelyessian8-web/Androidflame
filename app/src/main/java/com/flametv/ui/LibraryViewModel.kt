@@ -10,6 +10,7 @@ import com.flametv.automation.EnqueueResult
 import com.flametv.data.database.FlameDatabase
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.data.network.TmdbClient
+import com.flametv.data.network.ExternalCatalog
 import com.flametv.data.network.StreamClient
 import com.flametv.data.network.StreamStatus
 import com.flametv.data.network.TmdbItem
@@ -235,6 +236,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     val page = TmdbClient.api.discoverTv(key, page = 1)
                     catalogSize += page.totalResults
                     page.results
+                }
+                // Keyless providers alongside TMDB (not a fallback): extra
+                // rails of popular movies/shows from YTS and TVmaze.
+                add("YTS Movies", "movie") {
+                    ExternalCatalog.ytsMovies()
+                }
+                add("TVmaze Shows", "tv") {
+                    ExternalCatalog.tvMazeShows()
                 }
                 discoverMoviePage = 1
                 discoverTvPage = 1
@@ -618,6 +627,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 val savedHost = runCatching { java.net.URI(saved.serverUrl).host }.getOrNull()
                 val probes = buildList {
                     add("http://192.168.49.1:8000")
+                    // Household host fallback: the Termux server on the phone
+                    // at its usual LAN address. Keeps the TV library populated
+                    // even when its saved server URL/IP has gone stale.
+                    add("http://192.168.254.211:8000")
                     if (!savedHost.isNullOrBlank() &&
                         savedHost != "127.0.0.1" && savedHost != "localhost"
                     ) {
