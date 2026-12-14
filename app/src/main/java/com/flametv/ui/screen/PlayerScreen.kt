@@ -487,6 +487,11 @@ fun PlayerScreen(
                     setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                 }
             },
+            // Re-bind whenever the player instance is recreated (direct ->
+            // transcoded switch): factory runs once, so without this the
+            // view keeps the released player - audio plays, video surface
+            // stays black.
+            update = { view -> view.player = player },
             modifier = Modifier.fillMaxSize()
                 .pointerInput(Unit) {
                     // Left half: swipe up/down = brightness. Right half: volume.
