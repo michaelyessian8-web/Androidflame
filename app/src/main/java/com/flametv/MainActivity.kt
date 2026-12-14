@@ -178,6 +178,28 @@ private fun FlameTvApp() {
                 val episodes by viewModel.episodes.collectAsState()
                 LibraryScreen("TV Shows", episodes, isShows = true, onOpenDetails = ::openDetails)
             }
+            composable("sync") {
+                // Manual Sync trigger: rediscover the host and re-sync the
+                // library. Shows progress so the TV user knows it's working.
+                val syncStatus by viewModel.syncStatus.collectAsState()
+                val isSyncing by viewModel.isSyncing.collectAsState()
+                LaunchedEffect(Unit) { viewModel.autoSetupAndSync() }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Syncing Library…", color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            syncStatus.ifBlank { "Checking server…" },
+                            color = TextSecondary, fontSize = 16.sp,
+                            modifier = Modifier.padding(top = 12.dp)
+                        )
+                        if (isSyncing) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.padding(top = 24.dp).fillMaxWidth(0.4f)
+                            )
+                        }
+                    }
+                }
+            }
             composable("discover") {
                 // "Play now" works from both the phone and the TV (the host
                 // does the downloading); only permanent queueing is phone-only.
