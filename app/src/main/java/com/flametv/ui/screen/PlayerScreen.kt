@@ -369,9 +369,45 @@ fun PlayerScreen(
                 if (state == Player.STATE_ENDED && nextEpisode != null) showNext = true
             }
 
-            override fun onPlayerError(error: PlaybackException) {
+            private fun isCodecErrorRealtime(error: PlaybackException): Boolean {
+    // 1) Media3 decoder-error code range
+    if (error.errorCode in 3001..3004) return true
+    // 2) Cause chain contains "mediacodec" / "decoder" in class name
+    var cause: Throwable? = error
+    while (cause != null) {
+        val name = cause.javaClass.simpleName.lowercase()
+        if (name.contains("decoder") || name.contains("mediacodec")) return true
+        cause = cause.cause
+    }
+    // 3) Error message keywords that clearly indicate a source-format
+    //    / decoder mismatch (HEVC Main10, AV01, VP9) — not a transient
+    //    network/parse issue on a compatible file.
+    val msg = error.message?.lowercase().orEmpty()
+    if (msg.contains("video/hevc") || msg.contains("video/av01") ||
+        msg.contains("main10") || msg.contains("unsupported profile") ||
+        msg.contains("unsupported level") || msg.contains("decoder prohibited")
+    ) return true
+    // 4) Fallback: any remaining cause whose message contains "decoder"
+    //    or "mediacod" suggests the device's decoder can't handle the source.
+    cause = error
+    while (cause != null) {
+        val m = cause.message?.lowercase().orEmpty()
+        if (m.contains("decoder") || m.contains("mediacodec")) return true
+        cause = cause.cause
+    }
+    return false
+}
+
+override fun onPlayerError(error: PlaybackException) {
                 playbackError = error.message ?: "Playback error (code ${error.errorCode})"
-                if (isCodecError(error)) {
+                // Only auto-switch to the compatible (server-transcoded) stream
+                // when the error is clearly a decoder codec mismatch (e.g. HEVC
+                // Main10 on a phone whose MediaCodec rejects it).  For other error
+                // types (network, parsing, format compatibility on already-decodable
+                // files such as H.264) we do NOT auto-switch — the error panel
+                // offers "Play compatible stream" as a manual escape hatch so the
+                // user can opt-in without us second-guessing the file format.
+                if (isCodecErrorRealtime(error)) {
                     codecError = true
                     // Switch once to the compatible (server-transcoded)
                     // stream instead of dead-ending on the decoder error.
@@ -382,6 +418,11 @@ fun PlayerScreen(
                         playbackError = ""
                         hint = "Re-encoding a compatible stream…"
                     }
+                } else {
+                    // Non-realtime / transient error: keep useTranscoded as-is
+                    // so the error panel can offer manual choices.
+                    codecError = false
+                    playbackError = error.message ?: "Playback error (code ${error.errorCode})"
                 }
             }
         }
