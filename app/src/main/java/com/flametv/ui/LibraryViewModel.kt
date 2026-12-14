@@ -10,6 +10,8 @@ import com.flametv.automation.EnqueueResult
 import com.flametv.data.database.FlameDatabase
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.data.network.TmdbClient
+import com.flametv.data.network.StreamClient
+import com.flametv.data.network.StreamStatus
 import com.flametv.data.network.TmdbItem
 import com.flametv.data.repository.MediaRepository
 import com.flametv.data.repository.PreferencesRepository
@@ -19,12 +21,16 @@ import com.flametv.server.ServerAuth
 import com.flametv.server.ServiceDiscovery
 import com.flametv.update.ReleaseInfo
 import com.flametv.update.UpdateChecker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
@@ -77,6 +83,27 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private val _requestMessage = MutableStateFlow("")
     val requestMessage: StateFlow<String> = _requestMessage
+
+    // ---- Play now (stream & auto-evict) ----------------------------------
+    private val _streamStatus = MutableStateFlow<StreamStatus?>(null)
+    val streamStatus: StateFlow<StreamStatus?> = _streamStatus
+
+    private val _streamPlayback = MutableStateFlow<StreamPlayback?>(null)
+    val streamPlayback: StateFlow<StreamPlayback?> = _streamPlayback
+
+    private val _streamMessage = MutableStateFlow("")
+    val streamMessage: StateFlow<String> = _streamMessage
+
+    private var streamJob: Job? = null
+
+    // ---- Full-catalog Discover pagination --------------------------------
+    private val _discoverMoreAvailable = MutableStateFlow(false)
+    val discoverMoreAvailable: StateFlow<Boolean> = _discoverMoreAvailable
+
+    private var discoverMoviePage = 1
+    private var discoverTvPage = 1
+    private var discoverMovieDone = false
+    private var discoverTvDone = false
 
     init {
         // Keep the Discover "Requested" markers correct after a restart.
@@ -164,15 +191,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Loads TMDB's trending/popular rows. Only metadata is fetched - no video
-     * bytes, no device storage. Missing rows are simply omitted when a TMDB
-     * call fails, so a flaky network does not blank the whole screen.
+     * Loads TMDB's trending rows plus the first page of the full movie/TV
+     * catalogue (discover). Only metadata is fetched - no video bytes, no
+     * device storage. Missing rows are omitted when a call fails, so a flaky
+     * network does not blank the whole screen.
      */
     fun loadDiscover() {
         if (_discoverLoading.value) return
         viewModelScope.launch(Dispatchers.IO) {
             _discoverLoading.value = true
-            _discoverStatus.value = "Loading trending titles…"
+            _discoverStatus.value = "Loading titles…"
             try {
                 val key = preferences.settings.first().tmdbApiKey.trim()
                 if (key.isBlank()) {
@@ -191,23 +219,40 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { rows.add(DiscoverRow(title, mediaType, it)) }
                 }
+                var catalogSize = 0
                 add("Trending Movies", "movie") {
                     TmdbClient.api.trendingMovies(key).results
                 }
                 add("Trending TV Shows", "tv") {
                     TmdbClient.api.trendingTv(key).results
                 }
-                add("Popular Movies", "movie") {
-                    TmdbClient.api.popularMovies(key).results
+                add("All Movies", "movie") {
+                    val page = TmdbClient.api.discoverMovies(key, page = 1)
+                    catalogSize += page.totalResults
+                    page.results
                 }
-                add("Popular TV Shows", "tv") {
-                    TmdbClient.api.popularTv(key).results
+                add("All TV Shows", "tv") {
+                    val page = TmdbClient.api.discoverTv(key, page = 1)
+                    catalogSize += page.totalResults
+                    page.results
+                }
+                discoverMoviePage = 1
+                discoverTvPage = 1
+                discoverMovieDone = false
+                discoverTvDone = false
+                _discoverMoreAvailable.value = rows.any {
+                    it.title == "All Movies" || it.title == "All TV Shows"
                 }
                 _discoverRows.value = rows
-                _discoverStatus.value = if (rows.isEmpty()) {
-                    "TMDB returned no titles. Check the API key and your connection."
-                } else {
-                    "Tap a poster on the phone to add it to the download queue."
+                _discoverStatus.value = when {
+                    rows.isEmpty() ->
+                        "TMDB returned no titles. Check the API key and your connection."
+                    else ->
+                        "Tap a poster to play instantly on any device, or queue a " +
+                            "download on the phone." +
+                            if (catalogSize > 0) {
+                                "  $catalogSize titles in the full catalogue."
+                            } else ""
                 }
             } catch (e: Exception) {
                 _discoverStatus.value = "Could not load TMDB: ${e.message}"
@@ -215,6 +260,74 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 _discoverLoading.value = false
             }
         }
+    }
+
+    /**
+     * Appends the next catalogue page to the "All Movies" / "All TV Shows"
+     * rails so every TMDB title can be browsed (and streamed) on phone and TV.
+     */
+    fun loadMoreDiscover() {
+        if (_discoverLoading.value) return
+        if (!_discoverMoreAvailable.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _discoverLoading.value = true
+            try {
+                val key = preferences.settings.first().tmdbApiKey.trim()
+                if (key.isBlank()) return@launch
+                var added = 0
+                val moviePage = discoverMoviePage + 1
+                if (!discoverMovieDone && moviePage <= 500) {
+                    val page = runCatching {
+                        TmdbClient.api.discoverMovies(key, page = moviePage)
+                    }.getOrNull()
+                    val items = page?.results.orEmpty()
+                        .filter { it.id != 0 && it.displayTitle.isNotBlank() }
+                    if (items.isEmpty()) {
+                        discoverMovieDone = true
+                    } else {
+                        discoverMoviePage = moviePage
+                        appendDiscoverRow("All Movies", "movie", items)
+                        added += items.size
+                    }
+                }
+                val tvPage = discoverTvPage + 1
+                if (!discoverTvDone && tvPage <= 500) {
+                    val page = runCatching {
+                        TmdbClient.api.discoverTv(key, page = tvPage)
+                    }.getOrNull()
+                    val items = page?.results.orEmpty()
+                        .filter { it.id != 0 && it.displayTitle.isNotBlank() }
+                    if (items.isEmpty()) {
+                        discoverTvDone = true
+                    } else {
+                        discoverTvPage = tvPage
+                        appendDiscoverRow("All TV Shows", "tv", items)
+                        added += items.size
+                    }
+                }
+                _discoverMoreAvailable.value = !(discoverMovieDone && discoverTvDone)
+                _discoverStatus.value = if (added == 0) {
+                    "Reached the end of the TMDB catalogue."
+                } else {
+                    "Loaded $added more title(s) · movie page $discoverMoviePage, " +
+                        "TV page $discoverTvPage"
+                }
+            } finally {
+                _discoverLoading.value = false
+            }
+        }
+    }
+
+    private fun appendDiscoverRow(title: String, mediaType: String, items: List<TmdbItem>) {
+        val current = _discoverRows.value.toMutableList()
+        val index = current.indexOfFirst { it.title == title }
+        if (index < 0) {
+            current.add(DiscoverRow(title, mediaType, items.distinctBy { it.id }))
+        } else {
+            val merged = (current[index].items + items).distinctBy { it.id }
+            current[index] = current[index].copy(items = merged)
+        }
+        _discoverRows.value = current
     }
 
     /** Remote TMDB search (library files also have their own local Search). */
@@ -308,6 +421,105 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         EnqueueResult.BLOCKED -> DeviceRole.automationBlockedReason()
         EnqueueResult.ERROR ->
             "Could not write the queue. Grant file access in Server Setup, then try again."
+    }
+
+    // ---- Play now (stream & auto-evict) ----------------------------------
+
+    /**
+     * Starts an instant stream from the phone/Termux host. The host downloads
+     * the torrent sequentially into a temporary folder and serves the growing
+     * file over HTTP; this device (phone *or* TV) only plays the stream and
+     * stores nothing. [endStream] deletes the host's temporary copy.
+     */
+    fun playNow(item: TmdbItem, mediaType: String) {
+        val title = item.displayTitle
+        if (title.isBlank() || item.id == 0) return
+        _streamMessage.value = ""
+        _streamPlayback.value = null
+        _streamStatus.value = StreamStatus(
+            title = title,
+            state = "starting",
+            detail = "Finding a source…"
+        )
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch(Dispatchers.IO) {
+            val settings = preferences.settings.first()
+            try {
+                val year = (item.releaseDate ?: item.firstAirDate)
+                    ?.take(4)?.toIntOrNull()
+                var status = StreamClient.start(
+                    settings = settings,
+                    title = title,
+                    tmdbId = item.id,
+                    mediaType = mediaType,
+                    year = year
+                )
+                _streamStatus.value = status
+                while (isActive && status.id.isNotBlank() &&
+                    !status.ready && !status.failed && !status.finished
+                ) {
+                    delay(1_500)
+                    status = StreamClient.status(settings, status.id)
+                    _streamStatus.value = status
+                }
+                if (status.ready) {
+                    _streamPlayback.value = StreamPlayback(
+                        sessionId = status.id,
+                        title = status.title.ifBlank { title },
+                        url = StreamClient.absoluteUrl(settings, status.path),
+                        fileName = status.path.substringAfterLast('/'),
+                        posterUrl = item.posterUrl(),
+                        overview = item.overview,
+                        tmdbId = item.id,
+                        mediaType = mediaType,
+                        sizeBytes = status.size
+                    )
+                } else if (status.failed) {
+                    _streamMessage.value = status.detail.ifBlank {
+                        "No streamable source found for “$title”."
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _streamMessage.value = "Play now failed: ${e.message}"
+            } finally {
+                if (!isActive) _streamStatus.value = null
+            }
+        }
+    }
+
+    /** Abandons a buffering stream (nothing was played) and frees host disk. */
+    fun cancelStream() {
+        streamJob?.cancel()
+        streamJob = null
+        val id = _streamStatus.value?.id.orEmpty()
+        _streamStatus.value = null
+        _streamPlayback.value = null
+        if (id.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    StreamClient.stop(preferences.settings.first(), id)
+                }
+            }
+        }
+    }
+
+    /** Ends playback: removes the temporary torrent + data on the host. */
+    fun endStream() {
+        streamJob?.cancel()
+        streamJob = null
+        val sessionId = _streamPlayback.value?.sessionId
+            ?: _streamStatus.value?.id.orEmpty()
+        _streamPlayback.value = null
+        _streamStatus.value = null
+        if (sessionId.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    StreamClient.stop(preferences.settings.first(), sessionId)
+                }
+            }
+        }
     }
 
     /** One sync attempt. Returns the indexed count; throws on failure. */
@@ -574,6 +786,33 @@ data class DiscoverRow(
     val mediaType: String,
     val items: List<TmdbItem>
 )
+
+/** An in-flight "Play now" session handed from Discover to the player.
+ *  Deliberately not a Room row: the stream must never appear in the
+ *  persistent library or be touched by deleteMissing. */
+data class StreamPlayback(
+    val sessionId: String,
+    val title: String,
+    val url: String,
+    val fileName: String,
+    val posterUrl: String,
+    val overview: String,
+    val tmdbId: Int,
+    val mediaType: String,
+    val sizeBytes: Long
+) {
+    fun toMediaItem(): MediaItemEntity = MediaItemEntity(
+        id = -(kotlin.math.abs(tmdbId).coerceAtLeast(1)),
+        url = url,
+        fileName = fileName,
+        title = title,
+        tmdbId = tmdbId.takeIf { it != 0 },
+        overview = overview,
+        posterUrl = posterUrl,
+        isTv = mediaType == "tv",
+        addedAt = 0L
+    )
+}
 
 /** Case/punctuation-insensitive title key used to match a TMDB result to a
  *  file that is already in the library. */

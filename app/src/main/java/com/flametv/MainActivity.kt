@@ -7,6 +7,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -78,13 +79,13 @@ class MainActivity : ComponentActivity() {
 private data class RailDestination(val route: String, val label: String, val glyph: String)
 
 /**
- * Discover is deliberately absent on a TV: download requests and automation
- * are a phone/host responsibility, so the TV APK cannot start a download.
+ * Discover is available on TV too: "Play now" streams through the phone host,
+ * so the TV stores nothing. Queueing permanent downloads stays phone-only.
  */
 private fun railDestinationsFor(isTelevision: Boolean): List<RailDestination> = buildList {
     add(RailDestination("search", "Search", "⌕"))
     add(RailDestination("home", "Home", "⌂"))
-    if (!isTelevision) add(RailDestination("discover", "Discover", "✦"))
+    add(RailDestination("discover", "Discover", "✦"))
     add(RailDestination("movies", "Movies", "▦"))
     add(RailDestination("tv", "TV Shows", "▤"))
     add(RailDestination("settings", "Server Setup", "⚙"))
@@ -96,7 +97,7 @@ private fun FlameTvApp() {
     val viewModel: LibraryViewModel = viewModel()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route ?: "home"
-    val isPlayer = currentRoute.startsWith("player")
+    val isPlayer = currentRoute.startsWith("player") || currentRoute.startsWith("stream")
     val isDetails = currentRoute.startsWith("details")
 
     val latestRelease by viewModel.latestRelease.collectAsState()
@@ -176,9 +177,14 @@ private fun FlameTvApp() {
                 LibraryScreen("TV Shows", episodes, isShows = true, onOpenDetails = ::openDetails)
             }
             composable("discover") {
-                // Reachable from the phone rail. The screen itself also refuses
-                // to queue anything when it is running on a TV.
-                DiscoverScreen(viewModel = viewModel)
+                // "Play now" works from both the phone and the TV (the host
+                // does the downloading); only permanent queueing is phone-only.
+                DiscoverScreen(
+                    viewModel = viewModel,
+                    onOpenStream = {
+                        navController.navigate("stream") { launchSingleTop = true }
+                    }
+                )
             }
             composable("settings") {
                 ServerSetupScreen(viewModel = viewModel)
@@ -214,6 +220,33 @@ private fun FlameTvApp() {
                         }
                     }
                 )
+            }
+            // "Play now": an ephemeral host-streamed torrent. Leaving this
+            // route stops the stream and deletes the host's temporary copy.
+            composable("stream") {
+                val playback by viewModel.streamPlayback.collectAsState()
+                val current = playback
+                if (current == null) {
+                    LaunchedEffect(Unit) {
+                        if (navController.currentDestination?.route == "stream") {
+                            navController.popBackStack()
+                        }
+                    }
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Preparing stream…", color = Color.White)
+                    }
+                } else {
+                    PlayerScreen(
+                        viewModel = viewModel,
+                        itemId = current.toMediaItem().id,
+                        itemOverride = current.toMediaItem(),
+                        onExit = {
+                            viewModel.endStream()
+                            navController.popBackStack()
+                        },
+                        onPlayNext = {}
+                    )
+                }
             }
         }
         }

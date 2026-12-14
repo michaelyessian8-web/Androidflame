@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
@@ -168,12 +169,15 @@ fun PlayerScreen(
     onExit: () -> Unit,
     onPlayNext: (Int) -> Unit,
     /** True = ignore saved position and start at 0 (Details "Restart"). */
-    startFromBeginning: Boolean = false
+    startFromBeginning: Boolean = false,
+    /** Play-now stream: an in-memory item that is never stored in Room. */
+    itemOverride: MediaItemEntity? = null
 ) {
     val context = LocalContext.current
     val all by viewModel.allItems.collectAsState()
     val settings by viewModel.settings.collectAsState()
-    val item = remember(all, itemId) { all.firstOrNull { it.id == itemId } }
+    val transient = itemOverride != null
+    val item = itemOverride ?: remember(all, itemId) { all.firstOrNull { it.id == itemId } }
 
     if (item == null) {
         Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
@@ -182,7 +186,13 @@ fun PlayerScreen(
         return
     }
 
-    val nextEpisode = remember(all, item) { nextEpisodeAfter(all, item) }
+    // Back (phone gesture or TV remote) must run the caller's exit hook so a
+    // Play-now stream can delete its temporary copy on the host.
+    BackHandler { onExit() }
+
+    val nextEpisode = remember(all, item, transient) {
+        if (transient) null else nextEpisodeAfter(all, item)
+    }
     var showNext by remember(item.id) { mutableStateOf(false) }
     var hint by remember { mutableStateOf("") }
     var playbackError by remember(item.id, startFromBeginning) { mutableStateOf("") }
@@ -410,7 +420,7 @@ fun PlayerScreen(
                 // forced into the no-seek live transcode stream on a transient
                 // glitch, which caused freezing/restart. Manual "Play compatible
                 // stream" remains available on the error panel for real cases.
-                if (shouldAutoTranscode(error, item.fileName, item.url) && !useTranscoded) {
+                if (!transient && shouldAutoTranscode(error, item.fileName, item.url) && !useTranscoded) {
                     codecError = true
                     useTranscoded = true
                     playbackError = ""
@@ -423,7 +433,7 @@ fun PlayerScreen(
         player.addListener(listener)
         onDispose {
             runCatching {
-                if (player.duration > 0) {
+                if (!transient && player.duration > 0) {
                     viewModel.saveProgress(item.id, player.currentPosition, player.duration)
                 }
             }
@@ -436,7 +446,7 @@ fun PlayerScreen(
     LaunchedEffect(player) {
         while (true) {
             kotlinx.coroutines.delay(10_000)
-            if (player.isPlaying && player.duration > 0) {
+            if (!transient && player.isPlaying && player.duration > 0) {
                 viewModel.saveProgress(item.id, player.currentPosition, player.duration)
             }
         }
@@ -627,7 +637,7 @@ fun PlayerScreen(
                         }
                     }
                 ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-                if (codecError && !useTranscoded) {
+                if (!transient && codecError && !useTranscoded) {
                     Text(
                         "This device's video decoder can't play this file's codec. " +
                             "The compatible stream re-encodes it on the phone server as H.264 (up to 720p, no seeking).",

@@ -86,6 +86,26 @@ interface TmdbApi {
         @Query("include_adult") includeAdult: Boolean = false,
         @Query("language") language: String = "en-US"
     ): TmdbSearchResponse
+
+    // ---- Full-catalog browsing (paginated, up to TMDB's page limit) --------
+    @GET("discover/movie")
+    suspend fun discoverMovies(
+        @Query("api_key") apiKey: String,
+        @Query("sort_by") sortBy: String = "popularity.desc",
+        @Query("page") page: Int = 1,
+        @Query("vote_count.gte") voteCountGte: Int = 50,
+        @Query("include_adult") includeAdult: Boolean = false,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
+
+    @GET("discover/tv")
+    suspend fun discoverTv(
+        @Query("api_key") apiKey: String,
+        @Query("sort_by") sortBy: String = "popularity.desc",
+        @Query("page") page: Int = 1,
+        @Query("vote_count.gte") voteCountGte: Int = 50,
+        @Query("language") language: String = "en-US"
+    ): TmdbSearchResponse
 }
 
 data class TmdbSearchResponse(

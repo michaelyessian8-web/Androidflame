@@ -15,12 +15,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -68,7 +70,10 @@ import com.flametv.ui.theme.TextSecondary
  * the virtual folder - no second copy, nothing cached on the TV.
  */
 @Composable
-fun DiscoverScreen(viewModel: LibraryViewModel) {
+fun DiscoverScreen(
+    viewModel: LibraryViewModel,
+    onOpenStream: () -> Unit = {}
+) {
     val context = LocalContext.current
     val canRequest = remember(context) { DeviceRole.canManageDownloads(context) }
 
@@ -80,6 +85,9 @@ fun DiscoverScreen(viewModel: LibraryViewModel) {
     val requestStates by viewModel.requestStates.collectAsState()
     val message by viewModel.requestMessage.collectAsState()
     val library by viewModel.allItems.collectAsState()
+    val moreAvailable by viewModel.discoverMoreAvailable.collectAsState()
+    val stream by viewModel.streamStatus.collectAsState()
+    val streamMessage by viewModel.streamMessage.collectAsState()
 
     var query by remember { mutableStateOf("") }
     var magnetTitle by remember { mutableStateOf("") }
@@ -97,6 +105,14 @@ fun DiscoverScreen(viewModel: LibraryViewModel) {
         while (true) {
             kotlinx.coroutines.delay(10_000)
             viewModel.refreshRequestQueue()
+        }
+    }
+
+    // As soon as the host reports the stream ready, open the player. The
+    // player talks to the same host, so this works identically on phone/TV.
+    LaunchedEffect(stream?.ready, stream?.id, stream?.path) {
+        if (stream?.ready == true && !stream.path.isNullOrBlank()) {
+            onOpenStream()
         }
     }
 
@@ -122,11 +138,14 @@ fun DiscoverScreen(viewModel: LibraryViewModel) {
                 )
                 Text(
                     if (canRequest) {
-                        "Browse TMDB, then tap a poster to queue it. The phone " +
-                            "downloads it into the virtual folder; this device " +
-                            "never stores video."
+                        "Browse the full TMDB catalogue. Tap “Play now” to watch " +
+                            "instantly on this device or the TV - the phone streams " +
+                            "it and deletes the copy afterwards. Tap a poster to queue " +
+                            "a permanent download instead."
                     } else {
-                        DeviceRole.automationBlockedReason()
+                        "Browse the full TMDB catalogue and tap “Play now” to stream " +
+                            "through the phone. Nothing is stored on this device. " +
+                            "Permanent downloads are queued from the phone app."
                     },
                     color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp,
                     modifier = Modifier.padding(top = 8.dp)
@@ -243,6 +262,59 @@ fun DiscoverScreen(viewModel: LibraryViewModel) {
             }
         }
 
+        // Play-now buffering state. The host is downloading sequentially; this
+        // panel shows how close the first playable buffer is and can cancel.
+        val activeStream = stream
+        if (activeStream != null && !activeStream.ready &&
+            activeStream.state != "stopped" && !activeStream.failed
+        ) {
+            item {
+                Column(
+                    Modifier.padding(start = pagePad, end = pagePad, top = 14.dp)
+                        .fillMaxWidth()
+                        .background(Color(0xFF1C1C22), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Preparing “${activeStream.title}”…",
+                        color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold
+                    )
+                    val fraction = activeStream.progress.coerceIn(0f, 1f)
+                    if (activeStream.progress > 0f) {
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    Text(
+                        activeStream.detail.ifBlank { "Buffering…" },
+                        color = TextSecondary, fontSize = 12.sp, lineHeight = 18.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { viewModel.cancelStream() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF3A3A44), contentColor = Color.White
+                            ),
+                            modifier = Modifier.tvActivate { viewModel.cancelStream() }
+                        ) { Text("Cancel", fontSize = 12.sp) }
+                    }
+                }
+            }
+        }
+        if (streamMessage.isNotBlank()) {
+            item {
+                Text(
+                    streamMessage,
+                    color = Color(0xFFFF8A80), fontSize = 13.sp, lineHeight = 19.sp,
+                    modifier = Modifier.padding(start = pagePad, end = pagePad, top = 12.dp)
+                )
+            }
+        }
+
         if (searchHits.isNotEmpty()) {
             item { SectionTitle("TMDB Search Results") }
             item {
@@ -271,7 +343,8 @@ fun DiscoverScreen(viewModel: LibraryViewModel) {
                                 requestStates[key] ?: "queued"
                             } else null,
                             canRequest = canRequest,
-                            onRequest = { viewModel.requestTitle(item, mediaType) }
+                            onRequest = { viewModel.requestTitle(item, mediaType) },
+                            onPlay = { viewModel.playNow(item, mediaType) }
                         )
                     }
                 }
@@ -296,9 +369,32 @@ fun DiscoverScreen(viewModel: LibraryViewModel) {
                                 requestStates[key] ?: "queued"
                             } else null,
                             canRequest = canRequest,
-                            onRequest = { viewModel.requestTitle(item, row.mediaType) }
+                            onRequest = { viewModel.requestTitle(item, row.mediaType) },
+                            onPlay = { viewModel.playNow(item, row.mediaType) }
                         )
                     }
+                }
+            }
+        }
+
+        // Load the next page of the full TMDB catalogue so every title is
+        // browsable (and streamable) on both phone and TV.
+        if (moreAvailable) {
+            item {
+                Box(
+                    Modifier.fillMaxWidth().padding(horizontal = pagePad, vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Button(
+                        onClick = { viewModel.loadMoreDiscover() },
+                        enabled = !loading,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF2A2A32), contentColor = Color.White
+                        ),
+                        modifier = Modifier.tvActivate {
+                            if (!loading) viewModel.loadMoreDiscover()
+                        }
+                    ) { Text("Load more titles", fontSize = 14.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }
@@ -327,13 +423,16 @@ private fun TmdbRequestCard(
     inLibrary: Boolean,
     requestState: String?,
     canRequest: Boolean,
-    onRequest: () -> Unit
+    onRequest: () -> Unit,
+    onPlay: () -> Unit
 ) {
+    // Poster tap queues a permanent download on the phone, but on a TV (which
+    // cannot manage downloads) the same tap means "play now".
     val actionable = canRequest && !inLibrary && requestState == null
     Column(Modifier.width(width)) {
         TvFocusCard(
             modifier = Modifier.height(width * 1.5f).fillMaxWidth(),
-            onClick = { if (actionable) onRequest() }
+            onClick = { if (canRequest) { if (actionable) onRequest() } else onPlay() }
         ) { _ ->
             Box(Modifier.fillMaxSize()) {
                 val image = item.posterUrl()
@@ -397,7 +496,7 @@ private fun TmdbRequestCard(
         )
         val hint = when {
             inLibrary -> "Already in library"
-            !canRequest -> "Managed on phone"
+            !canRequest -> "▶ Play now"
             requestState != null -> requestStateLabel(requestState)
             else -> "＋ Tap to request"
         }
@@ -407,6 +506,21 @@ private fun TmdbRequestCard(
             fontSize = 11.sp, maxLines = 1,
             modifier = Modifier.padding(start = 2.dp, top = 2.dp)
         )
+        // Explicit stream action on every card so it is reachable with a
+        // remote: the TV never stores the video, the phone streams it.
+        Button(
+            onClick = onPlay,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = FlameRed, contentColor = Color.White
+            ),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            modifier = Modifier
+                .padding(top = 6.dp, start = 2.dp)
+                .height(32.dp)
+                .tvActivate { onPlay() }
+        ) {
+            Text("▶ Play", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        }
     }
 }
 

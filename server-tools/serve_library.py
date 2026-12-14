@@ -27,14 +27,29 @@ import argparse
 import base64
 import hmac
 import html
+import json
 import os
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
+
+# "Play now" streaming sessions. Imported lazily-tolerant: if the module is
+# missing the library server still works exactly as before.
+try:
+    import flametv_streams as _streams
+except Exception as _streams_error:  # noqa: BLE001
+    _streams = None
+    sys.stderr.write(
+        "[serve_library] streaming disabled: %s\n" % _streams_error
+    )
 
 
 class RangeRequestHandler(SimpleHTTPRequestHandler):
@@ -216,6 +231,20 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if with_body:
             self.wfile.write(html)
 
+    # -- Liveness probe -----------------------------------------------------
+    def _health(self):
+        # Tiny unauthenticated endpoint used by the in-process watchdog and
+        # by external monitors to prove the server is actually accepting
+        # connections (a hung process can still look "alive" in ps).
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     # -- Compatible-stream transcoding (phone decoder fallback) -------------
     def _query_params(self):
         return urllib.parse.parse_qs(
@@ -298,9 +327,257 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             except Exception:
                 proc.kill()
 
+    # -- "Play now" torrent streaming --------------------------------------
+    def _send_json(self, payload, code=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 64 * 1024:
+            return {}
+        try:
+            value = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, OSError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _stream_not_ready(self):
+        body = b"buffering: waiting for the torrent to download this part\n"
+        self.send_response(503)
+        self.send_header("Retry-After", "3")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _copy_growing_file(self, handle, sid, start, size, available):
+        """Stream a file that is still downloading, pausing at the frontier.
+
+        ExoPlayer's first progressive request has no Range header, so this
+        keeps the response open and writes bytes as they arrive. A stall
+        longer than the client read timeout simply ends the response; the
+        player reconnects with a fresh Range request.
+        """
+        handle.seek(start)
+        pos = start
+        stalled = 0.0
+        while pos < size:
+            if pos >= available:
+                info = _streams.file_info(sid, touch=True)
+                if info:
+                    available = info[2]
+                if pos >= available:
+                    if available >= size:
+                        break
+                    time.sleep(0.25)
+                    stalled += 0.25
+                    if stalled >= 20.0:
+                        break
+                    continue
+            to_read = min(256 * 1024, available - pos)
+            try:
+                chunk = handle.read(to_read)
+            except OSError:
+                break
+            if not chunk:
+                break
+            try:
+                self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                break
+            pos += len(chunk)
+            stalled = 0.0
+
+    def _serve_stream(self):
+        raw = unquote(self.path.split("?", 1)[0])
+        parts = raw.split("/")
+        if len(parts) < 4 or parts[1] != "stream":
+            self.send_error(404)
+            return
+        sid = parts[2]
+        info = _streams.file_info(sid, touch=True)
+        if not info:
+            self.send_error(404, "stream is not ready")
+            return
+        path, size, available, rel = info
+        if (
+            not path
+            or not _streams.is_allowed_path(path)
+            or size <= 0
+        ):
+            self.send_error(404, "stream file missing")
+            return
+        if not os.path.isfile(path):
+            # Metadata is ready but Transmission has not created the file
+            # yet (or is mid-move from the incomplete folder).
+            self._stream_not_ready()
+            return
+
+        range_header = self.headers.get("Range", "")
+        start, end, partial = 0, size - 1, False
+        if range_header.startswith("bytes="):
+            spec = range_header[len("bytes="):].split(",", 1)[0].strip()
+            a, _, b = spec.partition("-")
+            try:
+                if a == "":
+                    n = int(b)
+                    if 1 <= n <= size:
+                        start, partial = size - n, True
+                else:
+                    start = int(a)
+                    if b:
+                        end = int(b)
+                    partial = True
+            except ValueError:
+                partial = False
+        if partial and (start < 0 or start >= size or end < start):
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        end = min(end, size - 1)
+        if start >= available:
+            # Give the downloader a short chance to catch up (seek just past
+            # the buffer). Beyond that, ask the player to retry later.
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                time.sleep(0.4)
+                fresh = _streams.file_info(sid, touch=True)
+                if fresh:
+                    available = fresh[2]
+                if available > start:
+                    break
+            if start >= available:
+                self._stream_not_ready()
+                return
+
+        mime = self.guess_type(rel or path)
+        try:
+            handle = open(path, "rb")
+        except OSError:
+            self.send_error(404, "stream file missing")
+            return
+
+        if partial:
+            end = min(end, available - 1)
+            self._range_remaining = end - start + 1
+            self.send_response(206)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "HEAD":
+                handle.close()
+                return
+            handle.seek(start)
+            try:
+                self.copyfile(handle, self.wfile)
+            finally:
+                handle.close()
+            return
+
+        # No Range: ExoPlayer's initial progressive request. Stream live,
+        # including bytes downloaded after the response starts.
+        self._range_remaining = None
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command == "HEAD":
+            handle.close()
+            return
+        try:
+            self._copy_growing_file(handle, sid, 0, size, available)
+        finally:
+            handle.close()
+
+    def _privacy_status(self):
+        path = os.path.join(
+            os.environ.get("FLAMETV_HOME") or "/data/data/com.termux/files/home",
+            "flametv-privacy-status.json",
+        )
+        try:
+            with open(path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except (OSError, ValueError):
+            payload = {
+                "mode": "unknown",
+                "protected": False,
+                "detail": "torrent privacy guard is not running yet",
+                "updated": 0,
+            }
+        self._send_json(payload)
+
+    def _do_stream_get(self):
+        if _streams is None:
+            self._send_json(
+                {"ok": False, "state": "error",
+                 "detail": "streaming module (flametv_streams.py) is missing"},
+                503,
+            )
+            return
+        clean = self.path.split("?", 1)[0].rstrip("/")
+        if clean == "/stream/status":
+            sid = (self._query_params().get("id") or [""])[0]
+            self._send_json(_streams.status(sid))
+            return
+        self._serve_stream()
+
+    def _do_stream_post(self):
+        clean = self.path.split("?", 1)[0].rstrip("/")
+        if _streams is None:
+            self._send_json(
+                {"ok": False, "state": "error",
+                 "detail": "streaming module (flametv_streams.py) is missing"},
+                503,
+            )
+            return
+        payload = self._read_json_body()
+        if clean == "/stream/start":
+            self._send_json(_streams.start(payload))
+        elif clean == "/stream/stop":
+            self._send_json(_streams.stop(str(payload.get("id") or "")))
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        clean = self.path.split("?", 1)[0].rstrip("/")
+        if not clean.startswith("/stream/"):
+            self.send_error(404)
+            return
+        if self._require_auth():
+            self._do_stream_post()
+
     def do_GET(self):
+        if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
+            self._health()
+            return
         if self.path.split("?", 1)[0].rstrip("/") == "/download":
             self._download_page(True)
+            return
+        if self.path.split("?", 1)[0].rstrip("/") == "/privacy/status":
+            if self._require_auth():
+                self._privacy_status()
+            return
+        if self.path.split("?", 1)[0].startswith("/stream/"):
+            if self._require_auth():
+                self._do_stream_get()
             return
         if self._is_hidden_path():
             self.send_error(404)
@@ -312,8 +589,15 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
                 super().do_GET()
 
     def do_HEAD(self):
+        if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
+            self._health()
+            return
         if self.path.split("?", 1)[0].rstrip("/") == "/download":
             self._download_page(False)
+            return
+        if self.path.split("?", 1)[0].startswith("/stream/"):
+            if self._require_auth():
+                self._do_stream_get()
             return
         if self._is_hidden_path():
             self.send_error(404)
@@ -368,6 +652,73 @@ def load_password(args):
     return os.environ.get("FLAMETV_PASSWORD") or None
 
 
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    """Threaded server that never blocks on reverse DNS at bind time.
+
+    ``http.server.HTTPServer.server_bind`` calls ``socket.getfqdn(host)`` to
+    fill ``server_name``. On Termux with flaky/unreachable DNS that lookup
+    can hang for a long time (or spin) AFTER the socket is bound but BEFORE
+    ``server_activate()`` calls ``listen()``. The process then looks alive
+    while the port silently refuses connections - which is what made the
+    library server "keep stopping". Skipping the lookup makes startup
+    instant and deterministic.
+    """
+
+    daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+def start_health_watchdog(host, port):
+    """Exit the process if the server stops accepting connections, so runsv
+    (or any parent supervisor) restarts it with a fresh bind. Guards against
+    a socket that dies when the Wi-Fi interface/IP changes."""
+    probe_host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+
+    def _run():
+        failures = 0
+        while True:
+            time.sleep(15)
+            try:
+                with socket.create_connection((probe_host, port), timeout=5) as s:
+                    s.sendall(b"HEAD /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                    first = s.recv(128).split(b"\r\n", 1)[0]
+                    if b" 200 " not in first:
+                        raise OSError("unhealthy status")
+                failures = 0
+            except OSError:
+                failures += 1
+                if failures >= 3:
+                    sys.stderr.write(
+                        "[serve_library] health check failed %d times; "
+                        "exiting for supervisor restart\n" % failures
+                    )
+                    sys.stderr.flush()
+                    os._exit(1)
+
+    threading.Thread(target=_run, name="health-watchdog", daemon=True).start()
+
+
+def start_stream_gc():
+    """Delete abandoned "Play now" copies so temporary storage never grows."""
+    if _streams is None:
+        return
+
+    def _run():
+        while True:
+            time.sleep(60)
+            try:
+                _streams.gc()
+            except Exception:  # noqa: BLE001 - never kill the server over GC
+                pass
+
+    threading.Thread(target=_run, name="stream-gc", daemon=True).start()
+
+
 def main():
     ap = argparse.ArgumentParser(description="FlameTV library server")
     ap.add_argument("--port", type=int, default=8000)
@@ -384,11 +735,13 @@ def main():
         RangeRequestHandler.credentials = (args.user, password)
 
     handler = partial(RangeRequestHandler, directory=args.directory)
-    httpd = ThreadingHTTPServer((args.bind, args.port), handler)
+    httpd = FastThreadingHTTPServer((args.bind, args.port), handler)
     httpd.daemon_threads = True
     auth = "Basic auth ON" if password else "NO AUTH (trusted-LAN only!)"
     print(f"FlameTV library server on http://{args.bind}:{args.port} "
           f"serving {os.path.abspath(args.directory)} - {auth}", flush=True)
+    start_health_watchdog(args.bind, args.port)
+    start_stream_gc()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

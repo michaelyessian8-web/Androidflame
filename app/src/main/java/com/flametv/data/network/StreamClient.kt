@@ -1,0 +1,163 @@
+package com.flametv.data.network
+
+import com.flametv.data.repository.ServerSettings
+import okhttp3.Credentials
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * "Play now" client for the phone/Termux host's streaming sessions.
+ *
+ * The TV never downloads anything: the host resolves a torrent, downloads
+ * it sequentially into a temporary folder, and serves the growing file over
+ * plain HTTP with Range support. When playback ends the host deletes both
+ * the torrent and the temporary data ([stop]).
+ */
+data class StreamStatus(
+    val id: String = "",
+    val title: String = "",
+    val state: String = "idle",
+    val detail: String = "",
+    val path: String = "",
+    val size: Long = 0L,
+    val downloaded: Long = 0L,
+    val progress: Float = 0f,
+    /** Whole-torrent progress, so a non-sequential gap is still visible. */
+    val percent: Float = 0f,
+    val rate: Long = 0L,
+    val eta: Int = -1,
+    val ready: Boolean = false,
+    val speed: String = ""
+) {
+    val failed: Boolean get() = state == "no-source" || state == "error"
+    val finished: Boolean get() = state == "stopped"
+}
+
+object StreamClient {
+
+    private val JSON = "application/json; charset=utf-8".toMediaType()
+
+    // Metadata fetch + tracker connect can take a while on a cold torrent,
+    // so /stream/start gets a generous read timeout.
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .build()
+
+    private fun base(settings: ServerSettings): HttpUrl {
+        val url = settings.serverUrl.trim().trimEnd('/')
+        if (url.isBlank()) {
+            throw IllegalStateException(
+                "Connect this device to the phone server in Server Setup first."
+            )
+        }
+        return HttpUrl.get(url)
+    }
+
+    private fun request(
+        settings: ServerSettings,
+        url: HttpUrl,
+        body: String? = null
+    ): Request.Builder {
+        val builder = Request.Builder().url(url)
+        if (settings.username.isNotBlank() &&
+            PrivateHosts.credentialsAllowed(url)
+        ) {
+            builder.header(
+                "Authorization",
+                Credentials.basic(settings.username, settings.password)
+            )
+        }
+        if (body != null) {
+            builder.post(body.toRequestBody(JSON))
+        }
+        return builder
+    }
+
+    private fun parse(raw: String): StreamStatus {
+        val json = JSONObject(raw)
+        return StreamStatus(
+            id = json.optString("id"),
+            title = json.optString("title"),
+            state = json.optString("state", "idle"),
+            detail = json.optString("detail"),
+            path = json.optString("path"),
+            size = json.optLong("size"),
+            downloaded = json.optLong("downloaded"),
+            progress = json.optDouble("progress", 0.0).toFloat(),
+            percent = json.optDouble("percent", 0.0).toFloat(),
+            rate = json.optLong("rate"),
+            eta = json.optInt("eta", -1),
+            ready = json.optBoolean("ready", false),
+            speed = json.optString("speed")
+        )
+    }
+
+    private fun execute(builder: Request.Builder, timeoutSeconds: Long): StreamStatus {
+        client.newBuilder().readTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
+            .newCall(builder.build()).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(
+                        "Server ${response.code}: " + body.take(180)
+                    )
+                }
+                return parse(body)
+            }
+    }
+
+    /** Ask the host to find and start streaming a TMDB title. */
+    fun start(
+        settings: ServerSettings,
+        title: String,
+        tmdbId: Int,
+        mediaType: String,
+        year: Int?,
+        season: Int? = null,
+        episode: Int? = null,
+        /** User-pasted magnet / .torrent URL, when the caller has one. */
+        magnet: String? = null
+    ): StreamStatus {
+        val payload = JSONObject()
+            .put("title", title)
+            .put("tmdbId", tmdbId)
+            .put("mediaType", mediaType)
+        year?.let { payload.put("year", it) }
+        season?.let { payload.put("season", it) }
+        episode?.let { payload.put("episode", it) }
+        magnet?.takeIf { it.isNotBlank() }?.let { payload.put("magnet", it) }
+        val url = base(settings).newBuilder()
+            .addPathSegment("stream").addPathSegment("start").build()
+        return execute(request(settings, url, payload.toString()), 90)
+    }
+
+    fun status(settings: ServerSettings, id: String): StreamStatus {
+        val url = base(settings).newBuilder()
+            .addPathSegment("stream").addPathSegment("status")
+            .addQueryParameter("id", id).build()
+        return execute(request(settings, url), 20)
+    }
+
+    /** Stops the session and deletes the host's temporary copy. */
+    fun stop(settings: ServerSettings, id: String) {
+        if (id.isBlank()) return
+        val url = base(settings).newBuilder()
+            .addPathSegment("stream").addPathSegment("stop").build()
+        val payload = JSONObject().put("id", id).toString()
+        execute(request(settings, url, payload), 20)
+    }
+
+    /** Resolves a stream-relative path against the configured server. */
+    fun absoluteUrl(settings: ServerSettings, path: String): String {
+        if (path.isBlank()) return ""
+        return base(settings).newBuilder()
+            .addEncodedPathSegments(path.trimStart('/'))
+            .build()
+            .toString()
+    }
+}
