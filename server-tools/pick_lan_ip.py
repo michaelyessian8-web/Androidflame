@@ -97,15 +97,16 @@ def main():
             if ip.startswith("192.168.") and not ip.startswith("192.168.49."):
                 print(ip)
                 return 0
-    for _name, ip in found:
-        if ip.startswith("192.168."):
-            print(ip)
-            return 0
-    # Last resort: any private address that is not a tunnel/loopback.
+    # NOTE: deliberately no fallback to 192.168.49.x (Wi-Fi Direct/p2p) in
+    # default mode - binding the TV-facing server there made it unreachable
+    # on the home Wi-Fi. Exiting 1 makes the service retry in a few seconds
+    # until wlan0 gets its address, which is the correct behaviour.
+    # Last resort: any other private address that is not a tunnel/loopback
+    # and not the p2p subnet.
     for name, ip in found:
         if name.startswith(("lo", "tun", "wg", "dummy")):
             continue
-        if ip.startswith(("10.", "172.", "127.")):
+        if ip.startswith(("10.", "172.", "127.", "192.168.49.")):
             continue
         print(ip)
         return 0
