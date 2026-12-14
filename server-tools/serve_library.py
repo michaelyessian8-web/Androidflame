@@ -28,6 +28,8 @@ import base64
 import hmac
 import html
 import os
+import shutil
+import subprocess
 import sys
 import urllib.parse
 from functools import partial
@@ -214,6 +216,88 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if with_body:
             self.wfile.write(html)
 
+    # -- Compatible-stream transcoding (phone decoder fallback) -------------
+    def _query_params(self):
+        return urllib.parse.parse_qs(
+            urllib.parse.urlparse(self.path).query
+        )
+
+    def _serve_transcode(self):
+        """Stream an H.264/AAC re-encode for devices whose MediaCodec
+        cannot decode the source (e.g. HEVC 10-bit on some phones).
+        Requested with ?tr=1[&start=<ms>]; live stream, no Range/seek
+        (start offset is baked into ffmpeg). Direct file serving above
+        stays the default and is unaffected."""
+        raw_path = self.path.split("?", 1)[0]
+        path = self.translate_path(raw_path)
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            for cand in (
+                "/data/data/com.termux/files/usr/bin/ffmpeg",
+                "/usr/bin/ffmpeg",
+            ):
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    ffmpeg = cand
+                    break
+        if not ffmpeg:
+            body = (
+                b"Transcoding unavailable: install ffmpeg on the phone "
+                b"(pkg install ffmpeg), then restart the server."
+            )
+            self.send_response(503)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
+        start_ms = 0
+        raw_start = (self._query_params().get("start") or ["0"])[0]
+        if str(raw_start).isdigit():
+            start_ms = min(int(raw_start), 24 * 3600 * 1000)
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+        if start_ms > 0:
+            cmd += ["-ss", f"{start_ms / 1000:.3f}"]
+        cmd += [
+            "-i", path,
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-vf", "scale='min(1280,iw)':-2",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k",
+            "-f", "matroska", "pipe:1",
+        ]
+        try:
+            # ffmpeg's stderr (loglevel=error only) goes to the server log
+            # so transcode failures are diagnosable instead of silent.
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE
+            )
+        except OSError:
+            self.send_error(503)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/x-matroska")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.copyfile(proc.stdout, self.wfile)
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+
     def do_GET(self):
         if self.path.split("?", 1)[0].rstrip("/") == "/download":
             self._download_page(True)
@@ -222,7 +306,10 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         if self._require_auth():
-            super().do_GET()
+            if (self._query_params().get("tr") or [""])[0] == "1":
+                self._serve_transcode()
+            else:
+                super().do_GET()
 
     def do_HEAD(self):
         if self.path.split("?", 1)[0].rstrip("/") == "/download":

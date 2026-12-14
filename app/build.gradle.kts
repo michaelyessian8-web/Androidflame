@@ -13,9 +13,15 @@ android {
         applicationId = "com.flametv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.4.1"
+        versionCode = 11
+        versionName = "1.4.2"
         multiDexEnabled = true
+        // TMDB key baked in from the TMDB_API_KEY repo secret (CI) so fresh
+        // installs never need it typed in. A key pasted in Server Setup
+        // still overrides it. Empty when the secret is not set.
+        buildConfigField(
+            "String", "TMDB_API_KEY", "\"${System.getenv("TMDB_API_KEY") ?: ""}\""
+        )
     }
 
     compileOptions {
@@ -24,7 +30,10 @@ android {
     }
     kotlinOptions { jvmTarget = "1.8" }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }

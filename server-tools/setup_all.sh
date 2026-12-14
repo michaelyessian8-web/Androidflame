@@ -40,8 +40,11 @@ else
 fi
 TERMUX_PREFIX=/data/data/com.termux/files/usr
 MEDIA_DIR=${FLAMETV_MEDIA_DIR:-/storage/emulated/0/FlameTV}
-QUEUE_DIR="$MEDIA_DIR/.requests"
-QUEUE_FILE="$QUEUE_DIR/queue.jsonl"
+# Queue file stays where the FlameTV app writes it (internal shared
+# storage) even when MEDIA_DIR is an SD card: only the tiny queue JSONL
+# is internal, all torrent bytes go to MEDIA_DIR.
+QUEUE_FILE=${FLAMETV_QUEUE:-/storage/emulated/0/FlameTV/.requests/queue.jsonl}
+QUEUE_DIR=$(dirname "$QUEUE_FILE")
 CONFIG_FILE="$HOME_DIR/flametv-automation.json"
 TRANSMISSION_CONFIG_DIR="$HOME_DIR/.config/transmission-daemon"
 TRANSMISSION_PIDFILE="$HOME_DIR/transmission-daemon.pid"
@@ -175,6 +178,27 @@ case ":$PATH:" in
     *":$TERMUX_PREFIX/bin:"*) ;;
     *) PATH="$TERMUX_PREFIX/bin:$PATH"; export PATH ;;
 esac
+
+# ffmpeg powers the phone-compatible transcoded stream (?tr=1) for files
+# a phone decoder cannot handle (e.g. HEVC 10-bit). One-time install.
+if command -v ffmpeg >/dev/null 2>&1 || [ -x "$TERMUX_PREFIX/bin/ffmpeg" ]; then
+    ok "ffmpeg already installed (transcoding available)"
+elif [ "$SKIP_INSTALL" = "1" ]; then
+    info "ffmpeg missing and --skip-install set: direct playback only until 'pkg install -y ffmpeg'"
+else
+    info "installing ffmpeg via pkg (one-time)..."
+    # Attempt the install even as root (proot/CI shells report uid 0 but
+    # pkg can still work there); the verify below reports honestly.
+    if command -v pkg >/dev/null 2>&1; then
+        pkg install -y ffmpeg >"$HOME_DIR/ffmpeg_install.log" 2>&1 \
+            || { pkg update -y >>"$HOME_DIR/ffmpeg_install.log" 2>&1 && pkg install -y ffmpeg >>"$HOME_DIR/ffmpeg_install.log" 2>&1; }
+        if command -v ffmpeg >/dev/null 2>&1 || [ -x "$TERMUX_PREFIX/bin/ffmpeg" ]; then
+            ok "ffmpeg installed (transcoding available)"
+        else
+            bad "ffmpeg install failed (run: pkg install -y ffmpeg)"
+        fi
+    fi
+fi
 
 # --- 5. Transmission configuration --------------------------------------------
 step "5/8 Transmission settings (virtual folder, loopback RPC)"

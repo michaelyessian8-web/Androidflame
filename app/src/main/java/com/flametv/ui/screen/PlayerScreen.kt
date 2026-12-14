@@ -47,10 +47,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -61,8 +63,62 @@ import com.flametv.ui.tvActivate
 import okhttp3.Credentials
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import kotlin.math.max
 import kotlin.math.roundToInt
 import java.util.concurrent.TimeUnit
+
+/**
+ * Opening credits/recap skip for TV episodes when the "Auto-skip opening
+ * credits/recaps" setting is on. Only applies when playback starts near
+ * the top of the episode (resume point below the guard) - never when
+ * resuming mid-episode. Seeks to at least [INTRO_MIN_SKIP_MS].
+ */
+private const val INTRO_RESUME_GUARD_MS = 120_000L
+private const val INTRO_MIN_SKIP_MS = 90_000L
+
+/** Show the Up Next card this close to the end (closing credits). */
+private const val CREDITS_WINDOW_MS = 120_000L
+
+/**
+ * True when a playback failure is a codec/decoder problem (e.g. this
+ * device's MediaCodec rejects an HEVC Main10 file) rather than a network
+ * or parsing failure - the case the compatible-stream transcode fixes.
+ * Checks the Media3 decoder-error code range (3001-3004), the wrapped
+ * cause chain (DecoderInitializationException / MediaCodec exceptions),
+ * and codec keywords in messages.
+ */
+private fun isCodecError(error: PlaybackException): Boolean {
+    if (error.errorCode in 3001..3004) return true
+    var cause: Throwable? = error
+    while (cause != null) {
+        val name = cause.javaClass.simpleName.lowercase()
+        if (name.contains("decoder") || name.contains("mediacodec")) return true
+        val msg = cause.message?.lowercase().orEmpty()
+        if (msg.contains("mediacodec") || msg.contains("decoder") ||
+            msg.contains("decoding failed") || msg.contains("video/hevc") ||
+            msg.contains("video/av01") || msg.contains("video/vp9") ||
+            msg.contains("unsupported profile") || msg.contains("unsupported level")
+        ) return true
+        cause = cause.cause
+    }
+    return false
+}
+
+/**
+ * Builds the compatible-stream (transcoded) URL for an item.
+ *
+ * The built-in APK server (:8100) serves files directly and cannot
+ * transcode, but the Termux server (:8000, same folder on the host
+ * phone) re-encodes with ffmpeg via ?tr=1 - so library URLs that came
+ * from :8100 are rewritten to :8000 (same host) for the transcoded
+ * request. URLs already on :8000 (or any other port) pass through.
+ */
+private fun compatibleStreamUrl(url: String, resumeMs: Long): String {
+    val base = if (url.contains(":8100/")) url.replaceFirst(":8100/", ":8000/") else url
+    val sep = if (base.contains("?")) "&" else "?"
+    val start = if (resumeMs > 0) "&start=$resumeMs" else ""
+    return base + sep + "tr=1" + start
+}
 
 /**
  * Full-screen Media3/ExoPlayer streaming straight from the LAN HTTP/WebDAV URL.
@@ -103,6 +159,23 @@ fun PlayerScreen(
     // as does an explicit Restart. Later progress saves must not move it.
     val initialResumeMs = remember(item.id, item.url, startFromBeginning) {
         if (startFromBeginning) 0L else item.resumePositionMs
+    }
+    // Compatible-stream mode: server re-encodes to H.264 (?tr=1) for
+    // devices whose decoder cannot handle the source codec (e.g. HEVC
+    // 10-bit on some phones, while TVs decode it fine). The resume
+    // offset is baked into the transcode request instead of a seek.
+    var useTranscoded by remember(item.id) { mutableStateOf(false) }
+    var codecError by remember(item.id) { mutableStateOf(false) }
+    // Tracks whether auto-skip opening credits has run for this playback
+    // session so it only seeks once, not on every state change.
+    var autoSkipDone by remember(item.id) { mutableStateOf(false) }
+    val effectiveResumeMs = if (useTranscoded) 0L else initialResumeMs
+    val streamUrl = remember(item.url, useTranscoded, initialResumeMs) {
+        if (!useTranscoded) {
+            item.url
+        } else {
+            compatibleStreamUrl(item.url, initialResumeMs)
+        }
     }
     val containerFocus = remember { FocusRequester() }
     val nextFocus = remember { FocusRequester() }
@@ -182,10 +255,12 @@ fun PlayerScreen(
         showLevel("Brightness", b)
     }
 
-    val player = remember(item.id, item.url, settings.username, startFromBeginning) {
+    val player = remember(item.id, item.url, settings.username, startFromBeginning, useTranscoded) {
         val httpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            // Transcoding startup (decode + first GOP encode) can be slow
+            // on a phone CPU; give the compatible stream more slack.
+            .readTimeout(if (useTranscoded) 60 else 30, TimeUnit.SECONDS)
             .apply {
                 if (settings.username.isNotBlank()) {
                     addInterceptor(Interceptor { chain ->
@@ -211,19 +286,30 @@ fun PlayerScreen(
             .build()
         val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
         ExoPlayer.Builder(context)
+            // Fall back to a lower-priority (often software) decoder when
+            // the primary MediaCodec fails init, instead of erroring out.
+            .setRenderersFactory(
+                DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+            )
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
             .build()
             .apply {
-                val mediaBuilder = MediaItem.Builder().setUri(item.url)
+                val mediaBuilder = MediaItem.Builder().setUri(streamUrl)
                 // Explicit container MIME type: Media3 then demuxes correctly
                 // even when a server sends application/octet-stream, so MP4,
                 // MKV, MOV, WebM, AVI, TS/M2TS, MPG, WMV, FLV, 3GP, OGV,
                 // VOB and RMVB all play the same way.
-                com.flametv.data.parser.TorrentFilenameParser
-                    .mimeTypeForFile(item.fileName.ifBlank { item.url })
-                    ?.let { mediaBuilder.setMimeType(it) }
+                if (useTranscoded) {
+                    // The server transcode always outputs Matroska, whatever
+                    // container the source file is - say so explicitly.
+                    mediaBuilder.setMimeType("video/x-matroska")
+                } else {
+                    com.flametv.data.parser.TorrentFilenameParser
+                        .mimeTypeForFile(item.fileName.ifBlank { item.url })
+                        ?.let { mediaBuilder.setMimeType(it) }
+                }
                 item.subtitleUrl?.let { sub ->
                     val mime = when {
                         sub.endsWith(".vtt", true) -> MimeTypes.TEXT_VTT
@@ -249,26 +335,54 @@ fun PlayerScreen(
             }
     }
 
-    DisposableEffect(player, initialResumeMs) {
+    DisposableEffect(player, effectiveResumeMs) {
         var resumeSeekDone = false
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
                     playbackError = ""
-                    if (!resumeSeekDone && initialResumeMs > 0) {
+                    codecError = false
+                    if (!resumeSeekDone && effectiveResumeMs > 0) {
                         resumeSeekDone = true
                         // Guard against a stale saved position past the
                         // (possibly re-downloaded) file's real duration.
-                        if (player.duration <= 0 || initialResumeMs < player.duration) {
-                            player.seekTo(initialResumeMs)
+                        if (player.duration <= 0 || effectiveResumeMs < player.duration) {
+                            player.seekTo(effectiveResumeMs)
+                        }
+                    }
+                    // Auto-skip opening credits/recap for TV episodes when
+                    // enabled - only when playback starts near the top of
+                    // the episode, never when resuming mid-episode.
+                    if (!autoSkipDone && settings.autoSkipOpening && item.isTv) {
+                        autoSkipDone = true
+                        val resume = if (resumeSeekDone) effectiveResumeMs else 0L
+                        if (resume < INTRO_RESUME_GUARD_MS) {
+                            val dur = player.duration
+                            val target = maxOf(resume, INTRO_MIN_SKIP_MS)
+                            if (target > resume && (dur <= 0 || target < dur)) {
+                                player.seekTo(target)
+                                hint = "Skipping opening credits…"
+                            }
                         }
                     }
                 }
                 if (state == Player.STATE_ENDED && nextEpisode != null) showNext = true
             }
 
-            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            override fun onPlayerError(error: PlaybackException) {
                 playbackError = error.message ?: "Playback error (code ${error.errorCode})"
+                if (isCodecError(error)) {
+                    codecError = true
+                    // Switch once to the compatible (server-transcoded)
+                    // stream instead of dead-ending on the decoder error.
+                    // If that stream also fails, the error panel offers
+                    // "Play original stream" as the way back.
+                    if (!useTranscoded) {
+                        useTranscoded = true
+                        playbackError = ""
+                        hint = "Re-encoding a compatible stream…"
+                    }
+                }
             }
         }
         player.addListener(listener)
@@ -289,6 +403,19 @@ fun PlayerScreen(
             kotlinx.coroutines.delay(10_000)
             if (player.isPlaying && player.duration > 0) {
                 viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+            }
+        }
+    }
+
+    // Show the Up Next card as the closing credits start (last ~2 min),
+    // instead of waiting for playback to fully end.
+    LaunchedEffect(player) {
+        while (true) {
+            kotlinx.coroutines.delay(5_000)
+            val dur = player.duration
+            if (nextEpisode != null && dur > 0 && !showNext) {
+                val remaining = dur - player.currentPosition
+                if (remaining in 0..CREDITS_WINDOW_MS) showNext = true
             }
         }
     }
@@ -460,6 +587,49 @@ fun PlayerScreen(
                         }
                     }
                 ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                if (codecError && !useTranscoded) {
+                    Text(
+                        "This device's video decoder can't play this file's codec. " +
+                            "The compatible stream re-encodes it on the phone server as H.264 (up to 720p, no seeking).",
+                        color = Color(0xFFB3B3B3), fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 12.dp)
+                    )
+                    Button(
+                        onClick = {
+                            useTranscoded = true
+                            codecError = false
+                            playbackError = ""
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                        modifier = Modifier.padding(top = 12.dp).tvActivate {
+                            useTranscoded = true
+                            codecError = false
+                            playbackError = ""
+                        }
+                    ) { Text("▶  Play compatible stream", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                }
+                if (useTranscoded) {
+                    Text(
+                        "The compatible stream failed too (server transcoding may be unavailable).",
+                        color = Color(0xFFB3B3B3), fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 12.dp)
+                    )
+                    Button(
+                        onClick = {
+                            useTranscoded = false
+                            codecError = false
+                            playbackError = ""
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
+                        modifier = Modifier.padding(top = 12.dp).tvActivate {
+                            useTranscoded = false
+                            codecError = false
+                            playbackError = ""
+                        }
+                    ) { Text("▶  Play original stream", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                }
             }
         }
 

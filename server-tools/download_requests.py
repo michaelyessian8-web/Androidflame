@@ -63,7 +63,9 @@ DEFAULT_MEDIA = os.environ.get("FLAMETV_MEDIA_DIR", "/storage/emulated/0/FlameTV
 DEFAULT_CONFIG_PATH = os.path.join(HOME, "flametv-automation.json")
 PIDFILE = os.path.join(HOME, "download_requests.pid")
 POLL_SECONDS = 20
-RETRY_SECONDS = 6 * 60 * 60
+# no-source (no match yet / waiting for a <=cap source / transient empty
+# API result) is retried after an hour, not indefinitely blocked.
+RETRY_SECONDS = 60 * 60
 MAX_FEED_BYTES = 4 * 1024 * 1024
 MAGNET_RE = re.compile(r"magnet:\?[^\"'<>\s]+", re.I)
 YEAR_RE = re.compile(r"(?<![0-9])(19\d{2}|20\d{2})(?![0-9])")
@@ -110,13 +112,25 @@ def load_config():
         "rss_feeds": [],
         "json_api_sources": [],
         "min_score": 60,
+        # Never auto-download a torrent larger than this (4 GiB default).
+        # If only oversized sources exist the request stays "no-source"
+        # (waiting) and is retried later, when a smaller source may appear.
+        # User-pasted magnets/torrent URLs are exempt: explicit choice.
+        "max_torrent_bytes": 4 * 1024 * 1024 * 1024,
+        # Titles never to auto-download (matched on the normalized title).
+        "excluded_titles": [],
         "use_incomplete_dir": True,
         "incomplete_dir": None,
     }
     cfg.update(load_json(config_path, {}))
     cfg["media_dir"] = os.environ.get("FLAMETV_MEDIA_DIR") or cfg["media_dir"]
-    queue = os.environ.get("FLAMETV_QUEUE") or os.path.join(
-        cfg["media_dir"], ".requests", "queue.jsonl"
+    # The queue stays where the FlameTV app writes it (shared storage
+    # FlameTV/.requests) even when media_dir points at an SD card, so
+    # torrent bytes live on the SD while only this tiny JSONL is internal.
+    queue = (
+        os.environ.get("FLAMETV_QUEUE")
+        or cfg.get("queue")
+        or os.path.join(cfg["media_dir"], ".requests", "queue.jsonl")
     )
     cfg["queue"] = queue
     cfg["status"] = os.path.join(os.path.dirname(queue), "status.json")
@@ -149,6 +163,17 @@ def load_config():
         cfg["min_score"] = int(cfg.get("min_score", 60))
     except (TypeError, ValueError):
         cfg["min_score"] = 60
+    try:
+        cap = int(os.environ.get("FLAMETV_MAX_TORRENT_BYTES") or cfg.get("max_torrent_bytes"))
+        cfg["max_torrent_bytes"] = cap if cap > 0 else 4 * 1024 * 1024 * 1024
+    except (TypeError, ValueError):
+        cfg["max_torrent_bytes"] = 4 * 1024 * 1024 * 1024
+    excluded = cfg.get("excluded_titles") or []
+    if isinstance(excluded, str):
+        excluded = [excluded]
+    cfg["excluded_titles"] = [
+        e for e in excluded if isinstance(e, str) and e.strip()
+    ]
     return cfg, config_path
 
 
@@ -256,8 +281,12 @@ def parse_feed(data):
         # de-duplicate while preserving order
         magnets = list(dict.fromkeys(magnets))
         torrents = list(dict.fromkeys(torrents))
+        size_text = _child_text(node, ("size",))
+        size = int(size_text) if size_text.isdigit() else None
         if magnets or torrents:
-            entries.append({"title": title, "magnets": magnets, "torrents": torrents})
+            entries.append(
+                {"title": title, "magnets": magnets, "torrents": torrents, "size": size}
+            )
     return entries
 
 
@@ -322,7 +351,65 @@ def score_entry(entry, request):
     return base
 
 
-def best_link(entries, request, min_score):
+def format_bytes(size):
+    if size is None:
+        return "unknown size"
+    return f"{size / (1024 ** 3):.2f} GiB"
+
+
+MULTI_SEASON_RES = [
+    re.compile(r"\bs\d{1,2}\s+s\d{1,2}\b"),
+    re.compile(r"\bseasons?\s+\d{1,2}\s+(?:to\s+)?\d{1,2}\b"),
+]
+
+
+def _is_multi_season_pack(title):
+    hay = normalize(title)
+    return any(p.search(hay) for p in MULTI_SEASON_RES)
+
+
+def _season_of(title):
+    hay = normalize(title)
+    m = re.search(r"\bseason\s+(\d{1,2})\b", hay) or re.search(
+        r"(?<![a-z0-9])s(\d{1,2})(?:e\d{1,3})?\b", hay
+    )
+    return int(m.group(1)) if m else None
+
+
+def _looks_like_show_entry(title, wanted_tokens):
+    """True when the wanted title appears with a year/season marker right
+    after it ("FROM 2022 S03E08...", "www site - FROM 2022 S01E04...").
+    Titles that merely contain the words somewhere ("In from the Side",
+    another show's episode mentioning "from") return False, so they can
+    neither poison the latest-season math nor win the pick."""
+    if not wanted_tokens:
+        return False
+    hay = normalize(title).split()
+    n = len(wanted_tokens)
+    for i in range(len(hay) - n + 1):
+        if hay[i:i + n] == wanted_tokens:
+            following = hay[i + n:i + n + 3]
+            for tok in following:
+                if (
+                    re.fullmatch(r"(?:19|20)\d{2}", tok)
+                    or tok == "season"
+                    or re.fullmatch(r"s\d{1,2}(?:e\d{1,3})?", tok)
+                ):
+                    return True
+            return False
+    return False
+
+
+def pick_link(entries, request, min_score, max_bytes=None):
+    """Pick the best-scoring link within the size cap.
+
+    Returns (candidate, oversized): candidate is the best tuple
+    (score, is_magnet, title, link, size_bytes) whose known size is at
+    most max_bytes (unknown size counts as within cap - RSS magnets
+    carry no size), oversized the best over-cap match when nothing
+    within cap exists, so the caller can wait instead of downloading
+    something too large.
+    """
     scored = []
     for entry in entries:
         value = score_entry(entry, request)
@@ -331,13 +418,58 @@ def best_link(entries, request, min_score):
         link = (entry.get("magnets") or entry.get("torrents") or [""])[0]
         if not link:
             continue
+        size = entry.get("size")
         scored.append(
-            (value, 1 if entry.get("magnets") else 0, entry.get("title", ""), link)
+            (
+                value,
+                1 if entry.get("magnets") else 0,
+                entry.get("title", ""),
+                link,
+                size if isinstance(size, int) and size > 0 else None,
+            )
         )
     if not scored:
-        return None
-    scored.sort(reverse=True)
-    return scored[0]
+        return None, None
+    scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
+    # Multi-season shows: never take a torrent spanning several seasons.
+    # For a whole-title TV request (no specific season/episode), only the
+    # latest season OF THIS SHOW present in these results is eligible.
+    # "Of this show" matters: only entries that look like episodes of the
+    # wanted show (title + year/season marker) count - unrelated titles
+    # containing the same words, or other shows' episodes, must not set
+    # the latest season or slip in through the no-season-marker gap.
+    scored = [s for s in scored if not _is_multi_season_pack(s[2])]
+    if (
+        (request.get("mediaType") or "").lower() == "tv"
+        and request.get("season") is None
+        and request.get("episode") is None
+    ):
+        wanted_tokens = normalize(request.get("title", "")).split()
+        show_like = [
+            s for s in scored if _looks_like_show_entry(s[2], wanted_tokens)
+        ]
+        show_seasons = [_season_of(s[2]) for s in show_like]
+        known = [x for x in show_seasons if x is not None]
+        if known:
+            latest = max(known)
+            kept = [
+                s
+                for s, season in zip(show_like, show_seasons)
+                if season == latest
+            ]
+            if kept:
+                scored = kept
+    capped = [
+        s for s in scored if not max_bytes or s[4] is None or s[4] <= max_bytes
+    ]
+    oversized = [
+        s for s in scored if max_bytes and s[4] is not None and s[4] > max_bytes
+    ]
+    return (capped[0] if capped else None, oversized[0] if oversized else None)
+
+
+def best_link(entries, request, min_score, max_bytes=None):
+    return pick_link(entries, request, min_score, max_bytes)[0]
 
 
 # --------------------------------------------------------------------------
@@ -349,7 +481,11 @@ def api_query_for(request):
     parts = []
     title = (request.get("title") or "").strip()
     if title:
-        parts.append(title)
+        # Search APIs choke on punctuation (e.g. the colon in
+        # "Dexter: Resurrection" returns zero hits) - send clean words.
+        cleaned = " ".join(re.sub(r"[^A-Za-z0-9]+", " ", title).split())
+        if cleaned:
+            parts.append(cleaned)
     media_type = (request.get("mediaType") or "movie").lower()
     season, episode = request.get("season"), request.get("episode")
     if media_type == "tv" and season is not None:
@@ -401,9 +537,15 @@ def parse_api_entries(data):
             value = str(item.get(key) or "").strip()
             if value.lower().startswith(("http://", "https://")):
                 torrents.append(value)
+        size = None
+        raw_size = item.get("size")
+        if isinstance(raw_size, int) and raw_size > 0:
+            size = raw_size
+        elif isinstance(raw_size, str) and raw_size.strip().isdigit():
+            size = int(raw_size.strip())
         if magnets or torrents:
             entries.append(
-                {"title": name, "magnets": magnets, "torrents": torrents}
+                {"title": name, "magnets": magnets, "torrents": torrents, "size": size}
             )
     return entries
 
@@ -510,6 +652,15 @@ class Transmission:
 # --------------------------------------------------------------------------
 
 def resolve_request(request, cfg, feed_cache, transmission):
+    wanted_norm = normalize(request.get("title", ""))
+    for excluded in cfg.get("excluded_titles") or []:
+        ex_norm = normalize(excluded)
+        if ex_norm and (ex_norm in wanted_norm or wanted_norm in ex_norm):
+            update_status(
+                cfg, request["key"], "no-source",
+                f"excluded by user configuration ({excluded})",
+            )
+            return "no-source"
     if request.get("magnet"):
         link = request["magnet"].strip()
         detail = "magnet supplied with the request"
@@ -519,9 +670,15 @@ def resolve_request(request, cfg, feed_cache, transmission):
     else:
         link = ""
         detail = ""
+        cap = cfg.get("max_torrent_bytes")
+        capped = None
+        capped_label = ""
+        oversized = None
         # Title-targeted API sources first (e.g. a TPB search API the user
         # configured in json_api_sources); RSS feeds are the fallback.
-        best_api = None
+        # Only matches within the size cap are downloaded: if every match
+        # is oversized, the request waits (no-source, retried later) in
+        # case a smaller source appears, instead of filling the device.
         for source in cfg.get("json_api_sources") or []:
             cache_key = ("api", source, api_query_for(request).lower())
             if cache_key not in feed_cache:
@@ -534,25 +691,16 @@ def resolve_request(request, cfg, feed_cache, transmission):
                 except Exception as error:  # noqa: BLE001 - one bad source must not stop the rest
                     log(f"api source failed: {source}: {error}")
                     feed_cache[cache_key] = []
-            candidate = best_link(
-                feed_cache[cache_key], request, cfg["min_score"]
+            cand, over = pick_link(
+                feed_cache[cache_key], request, cfg["min_score"], cap
             )
-            if candidate and (best_api is None or candidate[0] > best_api[0]):
-                best_api = candidate
-        if best_api:
-            value, _is_magnet, title, link = best_api
-            detail = f"API match score {value}: {title}"
-        else:
-            feeds = cfg.get("rss_feeds") or []
-            if not feeds:
-                update_status(
-                    cfg, request["key"], "no-source",
-                    "add feeds to rss_feeds or a search API to "
-                    "json_api_sources in ~/flametv-automation.json, "
-                    "or paste a magnet in Discover",
-                )
-                return "no-source"
-            entries = []
+            if cand and (capped is None or cand[0] > capped[0]):
+                capped, capped_label = cand, "API"
+            if over and (oversized is None or over[0] > oversized[0]):
+                oversized = over
+        feeds = cfg.get("rss_feeds") or []
+        entries = []
+        if capped is None and feeds:
             for feed in feeds:
                 if feed not in feed_cache:
                     try:
@@ -562,18 +710,43 @@ def resolve_request(request, cfg, feed_cache, transmission):
                         log(f"feed failed: {feed}: {error}")
                         feed_cache[feed] = []
                 entries.extend(feed_cache[feed])
-            if not entries:
-                update_status(cfg, request["key"], "no-source", "no usable RSS items")
-                return "no-source"
-            best = best_link(entries, request, cfg["min_score"])
-            if not best:
-                update_status(
-                    cfg, request["key"], "no-source",
-                    "no RSS item matched the title closely enough",
-                )
-                return "no-source"
-            value, _is_magnet, title, link = best
-            detail = f"RSS match score {value}: {title}"
+            if entries:
+                cand, over = pick_link(entries, request, cfg["min_score"], cap)
+                if cand:
+                    capped, capped_label = cand, "RSS"
+                if over and (oversized is None or over[0] > oversized[0]):
+                    oversized = over
+        if capped:
+            value, _is_magnet, title, link, size = capped
+            detail = f"{capped_label} match score {value}"
+            if size:
+                detail += f" ({format_bytes(size)})"
+            detail += f": {title}"
+        elif oversized:
+            value, _is_magnet, title, _link, size = oversized
+            update_status(
+                cfg, request["key"], "no-source",
+                f"waiting for a source <= {format_bytes(cap)} (best available "
+                f"{format_bytes(size)}: {title}) - will retry automatically",
+            )
+            return "no-source"
+        elif not (cfg.get("json_api_sources") or feeds):
+            update_status(
+                cfg, request["key"], "no-source",
+                "add feeds to rss_feeds or a search API to "
+                "json_api_sources in ~/flametv-automation.json, "
+                "or paste a magnet in Discover",
+            )
+            return "no-source"
+        elif feeds and not entries and not (cfg.get("json_api_sources") or []):
+            update_status(cfg, request["key"], "no-source", "no usable RSS items")
+            return "no-source"
+        else:
+            update_status(
+                cfg, request["key"], "no-source",
+                "no source matched the title closely enough (or within the size cap)",
+            )
+            return "no-source"
 
     result, info = transmission.add(link, cfg["media_dir"])
     state = "duplicate" if result == "duplicate" else "downloading"

@@ -1,6 +1,7 @@
 package com.flametv.data.repository
 
 import android.content.Context
+import com.flametv.BuildConfig
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -14,7 +15,9 @@ data class ServerSettings(
     val serverUrl: String = "",
     val username: String = "",
     val password: String = "",
-    val tmdbApiKey: String = ""
+    val tmdbApiKey: String = "",
+    /** Auto-skip opening credits/recaps on TV episodes (player setting). */
+    val autoSkipOpening: Boolean = false
 )
 
 /** Persists server URL/credentials + TMDB key in DataStore Preferences (tiny, no video data). */
@@ -28,6 +31,7 @@ class PreferencesRepository(context: Context) {
         private val PASSWORD = stringPreferencesKey("password")
         private val TMDB_KEY = stringPreferencesKey("tmdb_api_key")
         private val HOST_SERVER = booleanPreferencesKey("host_server_enabled")
+        private val AUTO_SKIP_OPENING = booleanPreferencesKey("auto_skip_opening")
     }
 
     val settings: Flow<ServerSettings> = store.data.map { p ->
@@ -35,7 +39,11 @@ class PreferencesRepository(context: Context) {
             serverUrl = p[SERVER_URL] ?: "",
             username = p[USERNAME] ?: "",
             password = p[PASSWORD] ?: "",
-            tmdbApiKey = p[TMDB_KEY] ?: ""
+            // Fall back to the key baked in at build time (repo secret) so
+            // fresh installs work without typing it; a pasted key overrides.
+            tmdbApiKey = p[TMDB_KEY]?.takeIf { it.isNotBlank() }
+                ?: BuildConfig.TMDB_API_KEY,
+            autoSkipOpening = p[AUTO_SKIP_OPENING] ?: false
         )
     }
 
@@ -45,6 +53,11 @@ class PreferencesRepository(context: Context) {
 
     suspend fun setHostServerEnabled(enabled: Boolean) {
         store.edit { p -> p[HOST_SERVER] = enabled }
+    }
+
+    /** Persists the auto-skip-opening playback choice across restarts/updates. */
+    suspend fun setAutoSkipOpening(enabled: Boolean) {
+        store.edit { p -> p[AUTO_SKIP_OPENING] = enabled }
     }
 
     /**
@@ -61,6 +74,7 @@ class PreferencesRepository(context: Context) {
             p[USERNAME] = settings.username.trim()
             p[PASSWORD] = settings.password
             p[TMDB_KEY] = settings.tmdbApiKey.trim()
+            p[AUTO_SKIP_OPENING] = settings.autoSkipOpening
         }
         if (mirrorForHosting) {
             com.flametv.server.ServerAuth.mirrorExplicitCredentials(

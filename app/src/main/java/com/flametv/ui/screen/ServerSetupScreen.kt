@@ -125,8 +125,8 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
     }
 
     fun effective(): ServerSettings =
-        if (showAdvanced) ServerSettings(serverUrl, username, password, tmdbKey)
-        else ServerSettings(saved.serverUrl, saved.username, saved.password, tmdbKey)
+        if (showAdvanced) ServerSettings(serverUrl, username, password, tmdbKey, saved.autoSkipOpening)
+        else ServerSettings(saved.serverUrl, saved.username, saved.password, tmdbKey, saved.autoSkipOpening)
 
     val pagePad = pagePadding()
     val endPad = if (isCompactWidth()) pagePad else 220.dp
@@ -348,6 +348,19 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             },
             placeholder = "Paste key for posters and episode art"
         )
+
+        // Auto-skip opening credits/recaps on TV episodes
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(
+                checked = saved.autoSkipOpening,
+                onCheckedChange = { viewModel.setAutoSkipOpening(it) }
+            )
+            Text(
+                "Auto-skip opening credits/recaps",
+                color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(start = 12.dp)
+            )
+        }
 
         // Advanced: manual server URL ---------------------------------------
         Row(verticalAlignment = Alignment.CenterVertically) {

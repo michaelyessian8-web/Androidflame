@@ -7,5 +7,7 @@
     "https://example.test/feed.xml"
   ],
   "min_score": 60,
+  "max_torrent_bytes": 4294967296,
+  "excluded_titles": [],
   "json_api_sources": []
 }

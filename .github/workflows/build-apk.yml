@@ -75,6 +75,9 @@ jobs:
           FLAMETV_KEYSTORE_PASSWORD: ${{ secrets.FLAMETV_KEYSTORE_PASSWORD }}
           FLAMETV_KEY_ALIAS: ${{ secrets.FLAMETV_KEY_ALIAS }}
           FLAMETV_KEY_PASSWORD: ${{ secrets.FLAMETV_KEY_PASSWORD }}
+          # Baked into the APK as BuildConfig.TMDB_API_KEY so installs work
+          # without typing the key in Server Setup. Empty if unset.
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon --stacktrace

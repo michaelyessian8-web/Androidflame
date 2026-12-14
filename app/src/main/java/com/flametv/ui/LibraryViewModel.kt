@@ -138,6 +138,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** Persists the auto-skip-opening playback choice across restarts/updates. */
+    fun setAutoSkipOpening(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setAutoSkipOpening(enabled)
+        }
+    }
+
     suspend fun hostServerEnabled(): Boolean = preferences.hostServerEnabled.first()
 
     // ---- Discover / request queue ----------------------------------------
