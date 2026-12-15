@@ -740,9 +740,25 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         lastUpdateCheckAt = now
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val info = UpdateChecker.fetchLatest()
                 val app = getApplication<Application>()
                 val current = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: ""
+                // LAN mirror first: the phone server's manifest is IP-based
+                // (no DNS/internet), so checks work even when this device's
+                // DNS is broken. GitHub is only consulted when the mirror
+                // is absent or not newer than what's installed.
+                val savedUrl = runCatching { preferences.settings.first().serverUrl }
+                    .getOrDefault("")
+                val lanBases = buildList {
+                    if (savedUrl.isNotBlank()) add(savedUrl)
+                    add("http://127.0.0.1:8000")
+                }.distinct()
+                var info = UpdateChecker.fetchLanRelease(lanBases)
+                if (info == null || !UpdateChecker.isNewer(info.tagName, current)) {
+                    val gh = runCatching { UpdateChecker.fetchLatest() }.getOrNull()
+                    if (gh != null && (info == null || UpdateChecker.isNewer(gh.tagName, info.tagName))) {
+                        info = gh
+                    }
+                }
                 if (info != null && UpdateChecker.isNewer(info.tagName, current)) {
                     _latestRelease.value = info
                     _updateStatus.value = "Update ${info.tagName} is available."
@@ -750,7 +766,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     _updateStatus.value = "FlameTV is up to date (installed version $current)."
                 }
             } catch (e: Exception) {
-                if (force) _updateStatus.value = "Update check failed: ${e.message}"
+                if (force) {
+                    _updateStatus.value = if (e.message?.contains("Unable to resolve host") == true) {
+                        "Update check failed: couldn't resolve the update server (DNS). " +
+                            "When the phone server is on, updates are found over LAN automatically."
+                    } else {
+                        "Update check failed: ${e.message}"
+                    }
+                }
             }
         }
     }

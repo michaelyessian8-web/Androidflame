@@ -25,6 +25,7 @@ Usage:
 """
 import argparse
 import base64
+import hashlib
 import hmac
 import html
 import json
@@ -33,11 +34,13 @@ import select
 import shutil
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
@@ -220,6 +223,128 @@ def _transcode_ladder(target_w):
     if target_w <= 1280:
         return 3000, 3600, 6000
     return 6000, 7200, 12000
+
+
+# --------------------------------------------------------------------------
+# Mirrored-APK manifest (LAN update check without DNS)
+# --------------------------------------------------------------------------
+
+_APK_INFO_CACHE = {}
+
+
+def _axml_string_pool(data):
+    """Strings from the string-pool chunk of a binary AndroidManifest."""
+    off = 8
+    while off + 8 <= len(data):
+        ctype, hsize, csize = struct.unpack_from("<HHI", data, off)
+        if ctype == 0x0001:
+            count, _styles, flags, strs_start, _ = struct.unpack_from(
+                "<IIIII", data, off + 8
+            )
+            utf8 = bool(flags & 0x100)
+            offsets = struct.unpack_from("<%dI" % count, data, off + hsize)
+            base = off + strs_start
+            strings = []
+            for offset in offsets:
+                pos = base + offset
+                if utf8:
+                    def _rd_len(p):
+                        first = data[p]
+                        if first & 0x80:
+                            return ((first & 0x7F) << 8) | data[p + 1], p + 2
+                        return first, p + 1
+
+                    _, pos = _rd_len(pos)
+                    blen, pos = _rd_len(pos)
+                    strings.append(data[pos:pos + blen].decode("utf-8", "replace"))
+                else:
+                    length = struct.unpack_from("<H", data, pos)[0]
+                    pos += 2
+                    if length & 0x8000:
+                        length = ((length & 0x7FFF) << 16) | struct.unpack_from(
+                            "<H", data, pos
+                        )[0]
+                        pos += 2
+                    strings.append(
+                        data[pos:pos + length * 2].decode("utf-16-le", "replace")
+                    )
+            return strings
+        if csize == 0:
+            break
+        off += csize
+    return []
+
+
+def _apk_version_fields(path):
+    """(versionName, versionCode) from an APK's binary AndroidManifest."""
+    with zipfile.ZipFile(path) as archive:
+        data = archive.read("AndroidManifest.xml")
+    pool = _axml_string_pool(data)
+    version_name = None
+    version_code = None
+    off = 8
+    while off + 8 <= len(data):
+        ctype, _hsize, csize = struct.unpack_from("<HHI", data, off)
+        if ctype == 0x0102:  # START_ELEMENT
+            attr_start, attr_size, attr_count = struct.unpack_from(
+                "<HHH", data, off + 24
+            )
+            abase = off + 16 + attr_start
+            for index in range(attr_count):
+                at = abase + index * attr_size
+                _ns, name_idx, raw_idx = struct.unpack_from("<III", data, at)
+                _sz, _res0, dtype, dval = struct.unpack_from("<HBBI", data, at + 12)
+                if name_idx >= len(pool):
+                    continue
+                if pool[name_idx] == "versionName":
+                    if raw_idx != 0xFFFFFFFF and raw_idx < len(pool):
+                        version_name = pool[raw_idx]
+                    elif dtype == 3 and dval < len(pool):
+                        version_name = pool[dval]
+                elif pool[name_idx] == "versionCode" and dtype == 16:
+                    version_code = dval
+            if version_name is not None:
+                break
+        if csize == 0:
+            break
+        off += csize
+    return version_name, version_code
+
+
+def _mirrored_apk_info(directory):
+    """Version/size/SHA-256 of the FlameTV.apk mirrored in [directory].
+
+    Cached by (mtime, size) so repeat checks cost one stat. Returns None
+    when no readable APK is mirrored.
+    """
+    path = os.path.join(directory or ".", "FlameTV.apk")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    cached = _APK_INFO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        version_name, version_code = _apk_version_fields(path)
+        if version_name is None:
+            return None
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except (OSError, zipfile.BadZipFile, struct.error, KeyError, IndexError):
+        return None
+    info = {
+        "versionName": version_name,
+        "versionCode": version_code,
+        "sha256": digest.hexdigest(),
+        "size": st.st_size,
+    }
+    _APK_INFO_CACHE.clear()
+    _APK_INFO_CACHE[key] = info
+    return info
 
 
 class RangeRequestHandler(SimpleHTTPRequestHandler):
@@ -748,6 +873,15 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
                 proc.kill()
 
     # -- "Play now" torrent streaming --------------------------------------
+    def _apk_version(self):
+        info = _mirrored_apk_info(self.directory)
+        if info is None:
+            self._send_json({"ok": False, "detail": "no mirrored APK"}, 404)
+            return
+        payload = {"ok": True}
+        payload.update(info)
+        self._send_json(payload)
+
     def _send_json(self, payload, code=200):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(code)
@@ -1000,6 +1134,9 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             return
         if self.path.split("?", 1)[0].rstrip("/") == "/download":
             self._download_page(True)
+            return
+        if self.path.split("?", 1)[0].rstrip("/") == "/flametv-version.json":
+            self._apk_version()
             return
         if self.path.split("?", 1)[0].rstrip("/") == "/privacy/status":
             if self._require_auth():

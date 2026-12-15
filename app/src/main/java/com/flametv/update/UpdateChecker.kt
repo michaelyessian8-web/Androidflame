@@ -90,6 +90,55 @@ object UpdateChecker {
         return url.newBuilder().port(8000).encodedPath("/FlameTV.apk").build().toString()
     }
 
+    /** "<base>/flametv-version.json" on port 8000 for a private/LAN base, else null. */
+    private fun lanManifestUrl(base: String): String? {
+        val url = base.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
+        if (!PrivateHosts.isPrivateOrLoopback(url.host)) return null
+        return url.newBuilder().port(8000).encodedPath("/flametv-version.json").build().toString()
+    }
+
+    /**
+     * Latest release according to the phone LAN server's mirror manifest
+     * (GET /flametv-version.json on :8000) - no DNS or internet needed, so
+     * update checks work on devices whose DNS is broken (e.g. a TV whose
+     * resolver fails) as long as the phone server is reachable by IP.
+     * Returns a ReleaseInfo with a blank apkUrl (the download comes from
+     * the LAN mirror; its SHA-256 from the manifest is still enforced).
+     * Call from IO.
+     */
+    fun fetchLanRelease(lanBaseUrls: List<String>): ReleaseInfo? {
+        for (base in lanBaseUrls) {
+            val url = lanManifestUrl(base) ?: continue
+            try {
+                val body = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "FlameTV-Updater")
+                    .build().let { req ->
+                        lanClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) null else resp.body?.string()
+                        }
+                    } ?: continue
+                val json = JSONObject(body)
+                if (!json.optBoolean("ok", false)) continue
+                val version = json.optString("versionName")
+                if (version.isBlank()) continue
+                val sha = json.optString("sha256").lowercase()
+                    .takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+                val size = json.optLong("size", -1L).takeIf { it > 0 } ?: -1L
+                return ReleaseInfo(
+                    tagName = "v$version",
+                    apkUrl = "",
+                    apkName = "FlameTV.apk",
+                    sha256 = sha,
+                    apkSize = size
+                )
+            } catch (e: Exception) {
+                // Mirror unreachable (server off, wrong IP): try next base.
+            }
+        }
+        return null
+    }
+
     private fun isAllowedUpdateUrl(raw: String): Boolean {
         val url = raw.toHttpUrlOrNull() ?: return false
         return url.isHttps && url.host in ALLOWED_HOSTS
@@ -228,7 +277,12 @@ object UpdateChecker {
         lanBaseUrls: List<String> = emptyList(),
         onProgress: (Float) -> Unit
     ): File {
-        require(isAllowedUpdateUrl(release.apkUrl)) { "Refusing update from untrusted URL" }
+        // Blank apkUrl = discovered via the LAN manifest (no GitHub URL
+        // known); the LAN mirror candidates below are then the only
+        // sources, still fully verified (manifest SHA-256 + signer).
+        require(release.apkUrl.isBlank() || isAllowedUpdateUrl(release.apkUrl)) {
+            "Refusing update from untrusted URL"
+        }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val safeName = File(release.apkName).name
             .takeIf { it.endsWith(".apk", ignoreCase = true) }
@@ -251,7 +305,9 @@ object UpdateChecker {
         lanBaseUrls.forEach { base ->
             lanApkUrl(base)?.let { candidates += Triple(lanClient, it, true) }
         }
-        candidates += Triple(client, release.apkUrl, false)
+        if (release.apkUrl.isNotBlank()) {
+            candidates += Triple(client, release.apkUrl, false)
+        }
 
         var lastError: Exception? = null
         for ((httpClient, url, isLan) in candidates) {
