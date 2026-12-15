@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import com.flametv.automation.DeviceRole
 import com.flametv.automation.DownloadRequests
 import com.flametv.data.repository.ServerSettings
+import com.flametv.server.DirectLink
 import com.flametv.server.MediaServerService
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.isCompactWidth
@@ -68,6 +71,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
     val syncing by viewModel.isSyncing.collectAsState()
     val libraryItems by viewModel.allItems.collectAsState()
     val updateStatus by viewModel.updateStatus.collectAsState()
+    val direct by DirectLink.state.collectAsState()
     val appVersion = remember {
         try {
             @Suppress("DEPRECATION")
@@ -92,6 +96,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
     var showAdvanced by remember { mutableStateOf(false) }
 
     var serverRunning by remember { mutableStateOf(isBuiltInServerRunning(context)) }
+    var hasDirectPerm by remember { mutableStateOf(DirectLink.hasPermission(context)) }
     var permissionTick by remember { mutableIntStateOf(0) }
     val hasFileAccess = remember(permissionTick) {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
@@ -117,11 +122,22 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
 
     // Reflect service state / permission grants made in system Settings.
     LaunchedEffect(Unit) {
+        DirectLink.ensureInit(context)
         while (true) {
             serverRunning = isBuiltInServerRunning(context)
+            hasDirectPerm = DirectLink.hasPermission(context)
             permissionTick++
             kotlinx.coroutines.delay(3_000)
         }
+    }
+
+    // One-time nearby-devices permission for the direct link. Granting it
+    // immediately runs a reconnect so the link comes up without another tap.
+    val directPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasDirectPerm = granted
+        if (granted) viewModel.reconnectDirectLink()
     }
 
     fun effective(): ServerSettings =
@@ -223,6 +239,92 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
                 modifier = Modifier.height(50.dp)
                     .tvActivate { viewModel.setHostServerEnabled(false); serverRunning = false }
             ) { Text("Stop built-in server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+        }
+
+        // Direct link (Wi-Fi Direct phone <-> TV, no router / no internet) --
+        Text(
+            "Direct link (phone ↔ TV): " + when {
+                !hasDirectPerm -> "permission needed (one-time button below)"
+                direct.isGroupOwner ->
+                    "broadcasting at http://${direct.ownerAddress ?: "192.168.49.1"}:8100 - the TV can connect"
+                direct.groupFormed ->
+                    "connected to ${direct.ownerAddress ?: "phone"} - library syncs over this link"
+                direct.broadcasting -> "broadcast starting…"
+                direct.searching -> "searching for the phone… (automatic - keeps trying)"
+                else -> "off (automatic on this device type)"
+            },
+            color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold
+        )
+        Text(
+            "Fully automatic: on the phone, the direct broadcast starts with " +
+                "the built-in server; on the TV, FlameTV searches by itself, joins " +
+                "the phone, points at http://192.168.49.1:8100 and syncs - and " +
+                "reconnects by itself if the link drops. No router, no internet " +
+                "and no repeater app needed; this link never touches your home " +
+                "network or the internet. If it ever fails to come up, use " +
+                "Reconnect below.",
+            color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp
+        )
+        if (direct.message.isNotBlank()) {
+            Text(direct.message, color = Color(0xFF8BC34A), fontSize = 14.sp, lineHeight = 20.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            if (!hasDirectPerm) {
+                Button(
+                    onClick = { directPermLauncher.launch(DirectLink.requiredPermission()) },
+                    colors = ButtonDefaults.buttonColors(containerColor = FlameRed, contentColor = Color.White),
+                    modifier = Modifier.height(50.dp)
+                        .tvActivate { directPermLauncher.launch(DirectLink.requiredPermission()) }
+                ) { Text("Allow nearby devices (direct link)", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            }
+            Button(
+                onClick = {
+                    if (!hasDirectPerm) directPermLauncher.launch(DirectLink.requiredPermission())
+                    else viewModel.reconnectDirectLink()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = FlameRed, contentColor = Color.White),
+                modifier = Modifier.height(50.dp)
+                    .tvActivate {
+                        if (!hasDirectPerm) directPermLauncher.launch(DirectLink.requiredPermission())
+                        else viewModel.reconnectDirectLink()
+                    }
+            ) { Text("Reconnect direct link", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+            Button(
+                onClick = {
+                    if (isTelevision) viewModel.disconnectDirectLink()
+                    else viewModel.stopDirectBroadcast()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+                modifier = Modifier.height(50.dp)
+                    .tvActivate {
+                        if (isTelevision) viewModel.disconnectDirectLink()
+                        else viewModel.stopDirectBroadcast()
+                    }
+            ) {
+                Text(
+                    if (isTelevision) "Disconnect direct link" else "Stop direct broadcast",
+                    fontSize = 16.sp, fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        // Manual peer pick: only needed if automation found the wrong device
+        // (or none) - tapping one connects to it directly.
+        if (hasDirectPerm && !direct.groupFormed && direct.peers.isNotEmpty()) {
+            Text(
+                "Nearby device(s) found - tap to connect:",
+                color = TextSecondary, fontSize = 14.sp
+            )
+            direct.peers.take(4).forEach { peer ->
+                val label = runCatching { peer.deviceName?.takeIf { it.isNotBlank() } }.getOrNull()
+                    ?: peer.deviceAddress
+                Button(
+                    onClick = { viewModel.connectDirectPeer(peer) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+                    modifier = Modifier.height(50.dp)
+                        .tvActivate { viewModel.connectDirectPeer(peer) }
+                ) { Text("Connect to $label", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            }
         }
 
         if (hasFileAccess) {

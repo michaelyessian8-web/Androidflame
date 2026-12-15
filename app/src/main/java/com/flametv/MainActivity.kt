@@ -63,6 +63,7 @@ import com.flametv.ui.theme.BackgroundBlack
 import com.flametv.ui.theme.FlameRed
 import com.flametv.ui.theme.FlameTVTheme
 import com.flametv.ui.theme.SurfaceDark
+import com.flametv.server.DirectLink
 import com.flametv.server.MediaServerService
 import com.flametv.ui.theme.TextSecondary
 import com.flametv.ui.tvClickable
@@ -116,7 +117,12 @@ private fun FlameTvApp() {
     val serverContext = LocalContext.current
     LaunchedEffect(Unit) {
         // Respect a Stop chosen in Server Setup (persisted across restarts).
-        if (viewModel.hostServerEnabled()) MediaServerService.start(serverContext)
+        val hostEnabled = viewModel.hostServerEnabled()
+        if (hostEnabled) MediaServerService.start(serverContext)
+        // Direct link (Wi-Fi Direct, no router/internet): a TV auto-searches
+        // for the phone and joins it; a hosting phone auto-broadcasts. The
+        // manual Reconnect button lives in Server Setup.
+        DirectLink.autoStart(serverContext, hostEnabled)
         viewModel.autoSetupAndSync()
         // Library auto-refresh: newly finished downloads appear within a
         // minute without reopening the app or visiting Server Setup.

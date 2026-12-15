@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.flametv.automation.DeviceRole
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -56,16 +57,55 @@ class MediaServerService : Service() {
             root, PORT, pickBindAddresses(),
             credentialsProvider = { ServerAuth.credentials(applicationContext) }
         ).also { it.start() }
+        instance = this
         if (hasVideos(root)) {
             advertise()
+        }
+        // Direct link (phone side): hosting means broadcasting, so a TV can
+        // reach this server over Wi-Fi Direct with no router at all. The
+        // group-owner transition rebinds the server onto 192.168.49.1 via
+        // rebind() (DirectLink calls it). TVs never broadcast - they are
+        // the receivers.
+        if (!DeviceRole.isTelevision(applicationContext) &&
+            DirectLink.hasPermission(applicationContext)
+        ) {
+            try {
+                DirectLink.startBroadcast(applicationContext)
+            } catch (e: Exception) {
+                // no permission / no Wi-Fi Direct: LAN serving still works
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
+    /** Restarts the embedded server onto a freshly picked bind-address set
+     *  (see companion [rebind]). */
+    @Synchronized
+    private fun rebindNow() {
+        val fresh = EmbeddedHttpServer(
+            pickRoot(), PORT, pickBindAddresses(),
+            credentialsProvider = { ServerAuth.credentials(applicationContext) }
+        )
+        val old = server
+        server = fresh
+        old?.stop()
+        fresh.start()
+    }
+
     override fun onDestroy() {
+        if (instance === this) instance = null
         server?.stop()
         server = null
+        // Stopping the host server also stops the direct broadcast; a
+        // restart (e.g. saveSettings) recreates it from onCreate.
+        if (!DeviceRole.isTelevision(applicationContext)) {
+            try {
+                DirectLink.stopBroadcast(applicationContext)
+            } catch (e: Exception) {
+                // already down
+            }
+        }
         try {
             registrationListener?.let { nsdManager?.unregisterService(it) }
         } catch (e: Exception) {
@@ -109,6 +149,25 @@ class MediaServerService : Service() {
         const val PORT = 8100
         const val SERVICE_TYPE = "_flametv._tcp."
         const val SERVICE_NAME = "FlameTV"
+
+        @Volatile
+        private var instance: MediaServerService? = null
+
+        /**
+         * Rebinds the running built-in server onto the CURRENT interface
+         * set. Called by DirectLink when the phone becomes (or stops
+         * being) the Wi-Fi Direct group owner, so the server gains (or
+         * drops) the 192.168.49.1 p2p address picked up by
+         * [pickBindAddresses]. No-op when this device is not hosting.
+         */
+        fun rebind(context: Context) {
+            val svc = instance ?: return
+            try {
+                svc.rebindNow()
+            } catch (e: Exception) {
+                // keep the old binding; LAN serving is unaffected
+            }
+        }
 
         /**
          * Addresses to bind: loopback (this device's own installs) plus

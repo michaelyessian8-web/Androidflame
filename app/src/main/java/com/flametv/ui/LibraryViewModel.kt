@@ -1,6 +1,7 @@
 package com.flametv.ui
 
 import android.app.Application
+import android.net.wifi.p2p.WifiP2pDevice
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.flametv.automation.DeviceRole
@@ -17,6 +18,8 @@ import com.flametv.data.network.TmdbItem
 import com.flametv.data.repository.MediaRepository
 import com.flametv.data.repository.PreferencesRepository
 import com.flametv.data.repository.ServerSettings
+import com.flametv.server.DirectLink
+import com.flametv.server.DirectState
 import com.flametv.server.MediaServerService
 import com.flametv.server.ServerAuth
 import com.flametv.server.ServiceDiscovery
@@ -109,6 +112,73 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     init {
         // Keep the Discover "Requested" markers correct after a restart.
         refreshRequestQueue()
+        // Direct link (Wi-Fi Direct): on a TV, the moment the direct group
+        // with the phone forms, point this install at the phone's built-in
+        // server over the p2p address and sync - no router needed. When
+        // the group drops, fall back to normal LAN auto-discovery.
+        viewModelScope.launch {
+            DirectLink.state.collect { onDirectStateChanged(it) }
+        }
+    }
+
+    /** Server URL currently applied because of an active direct link, so
+     *  the same link is not re-applied (and re-synced) on every emission. */
+    @Volatile
+    private var appliedDirectUrl: String? = null
+
+    private suspend fun onDirectStateChanged(st: DirectState) {
+        val owner = st.ownerAddress
+        if (st.groupFormed && !st.isGroupOwner && !owner.isNullOrBlank()) {
+            val url = "http://$owner:${MediaServerService.PORT}"
+            if (appliedDirectUrl == url) return
+            appliedDirectUrl = url
+            val direct = preferences.settings.first().copy(serverUrl = url)
+            // mirrorForHosting=false: these are the PHONE's credentials
+            // for reaching its server, never this TV's hosting secret.
+            preferences.save(direct, mirrorForHosting = false)
+            _syncStatus.value = "Direct link to the phone at $url - syncing library…"
+            syncVirtualFolder(direct, mirrorForHosting = false)
+        } else if (!st.groupFormed && appliedDirectUrl != null) {
+            appliedDirectUrl = null
+            val current = preferences.settings.first()
+            if (current.serverUrl.contains("192.168.49.")) {
+                preferences.save(current.copy(serverUrl = ""), mirrorForHosting = false)
+                _syncStatus.value = "Direct link ended - rediscovering server on Wi-Fi…"
+                autoSetupAndSync()
+            }
+        }
+    }
+
+    /** Manual "Reconnect direct link" (Server Setup): phone re-broadcasts,
+     *  TV re-joins the phone; if already connected, re-applies the direct
+     *  server URL and re-syncs immediately. */
+    fun reconnectDirectLink() {
+        val app = getApplication<Application>()
+        DirectLink.reconnect(app)
+        val st = DirectLink.state.value
+        if (st.groupFormed && !st.isGroupOwner && !st.ownerAddress.isNullOrBlank()) {
+            viewModelScope.launch {
+                appliedDirectUrl = null // force re-apply + re-sync below
+                onDirectStateChanged(DirectLink.state.value)
+            }
+        }
+    }
+
+    /** Manual peer pick (Server Setup list) when automation chose wrong. */
+    fun connectDirectPeer(device: WifiP2pDevice) {
+        DirectLink.connectTo(getApplication(), device)
+    }
+
+    fun startDirectBroadcast() {
+        DirectLink.startBroadcast(getApplication())
+    }
+
+    fun stopDirectBroadcast() {
+        DirectLink.stopBroadcast(getApplication())
+    }
+
+    fun disconnectDirectLink() {
+        DirectLink.disconnect(getApplication())
     }
 
     private val _latestRelease = MutableStateFlow<ReleaseInfo?>(null)
