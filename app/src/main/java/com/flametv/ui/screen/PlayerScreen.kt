@@ -725,13 +725,16 @@ fun PlayerScreen(
                 // Retries exhausted (or not retryable): show a classified,
                 // actionable message instead of a raw exception string.
                 playbackError = friendlyPlayerError(error)
-                // Only offer the compatible stream when this device
-                // genuinely cannot decode the source: never for native
-                // H.264, and never after playback already started fine
-                // (a mid-stream error is transient -> Retry is enough).
+                // Offer the compatible stream on any genuine decoder
+                // failure before playback started - including native
+                // H.264: some devices reject specific H.264 streams
+                // (odd dimensions, 5.1 AAC, profile quirks) even though
+                // H.264 generally decodes fine, and the error text already
+                // promises this button. This is MANUAL only - the
+                // auto-switch gate above (shouldAutoTranscode) still never
+                // forces H.264 into the no-seek transcode unasked.
                 codecError = !playbackReachedReady && !useTranscoded &&
-                    isCodecError(error) &&
-                    !isNativeH264(item.fileName, item.url, sourceVideoMime)
+                    isCodecError(error)
             }
         }
         player.addListener(listener)
