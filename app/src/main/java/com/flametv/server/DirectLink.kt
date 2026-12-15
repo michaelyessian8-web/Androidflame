@@ -58,6 +58,14 @@ data class DirectState(
  */
 object DirectLink {
 
+    /** Broadcast network name shown on the TV. The platform requires
+     *  ^DIRECT-xy.* so "DIRECT-FlameTV" is the closest valid spelling of
+     *  "direct flametv". A passphrase is mandatory alongside a name in
+     *  WifiP2pConfig.Builder; P2P clients joining via FlameTV don't need
+     *  it, but a legacy Wi-Fi join (TV settings menu) does. */
+    const val GROUP_NAME = "DIRECT-FlameTV"
+    const val GROUP_PASSPHRASE = "flametv-direct"
+
     private val _state = MutableStateFlow(DirectState())
     val state: StateFlow<DirectState> = _state.asStateFlow()
 
@@ -192,7 +200,7 @@ object DirectLink {
                         else -> it.broadcasting
                     },
                     message = when {
-                        formed && owner -> "Direct broadcast ON - the TV can connect now."
+                        formed && owner -> "Direct broadcast ON ($GROUP_NAME) - the TV can connect now."
                         formed -> "Connected direct to the phone."
                         it.broadcasting -> "Direct broadcast starting - waiting for the group…"
                         else -> it.message
@@ -234,7 +242,7 @@ object DirectLink {
         broadcastStarting = true
         autoReceiver = false
         _state.update { it.copy(broadcasting = true, message = "Starting direct broadcast…") }
-        m.createGroup(ch, object : WifiP2pManager.ActionListener {
+        val listener = object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 broadcastStarting = false
                 _state.update { it.copy(message = "Direct broadcast starting - waiting for the group…") }
@@ -255,7 +263,19 @@ object DirectLink {
                     }
                 }
             }
-        })
+        }
+        // Named broadcast so the TV sees "DIRECT-FlameTV" in its Wi-Fi
+        // list. WifiP2pConfig.Builder needs API 29+ and a passphrase
+        // alongside the name; older devices get a plain unnamed group.
+        val config = try {
+            WifiP2pConfig.Builder()
+                .setNetworkName(GROUP_NAME)
+                .setPassphrase(GROUP_PASSPHRASE)
+                .build()
+        } catch (t: Throwable) {
+            null
+        }
+        if (config != null) m.createGroup(ch, config, listener) else m.createGroup(ch, listener)
     }
 
     /** Phone: tear the group down. */
@@ -306,7 +326,9 @@ object DirectLink {
     }
 
     /** TV: connect to the selected phone peer as a client. */
-    fun connectTo(context: Context, device: WifiP2pDevice) {
+    fun connectTo(context: Context, device: WifiP2pDevice) = connectAttempt(context, device, 0)
+
+    private fun connectAttempt(context: Context, device: WifiP2pDevice, attempt: Int) {
         ensureInit(context)
         val m = manager
         val ch = channel
@@ -315,24 +337,45 @@ object DirectLink {
         connecting = true
         lastConnectAttemptAt = System.currentTimeMillis()
         saveLastPeer(device.deviceAddress)
-        val config = WifiP2pConfig().apply {
-            deviceAddress = device.deviceAddress
-            // 0 = WpsInfo.DISABLED (constant not exposed in this SDK):
-            // no WPS prompt - the phone group accepts the join directly.
-            wps.setup = 0
-            groupOwnerIntent = 0 // prefer to stay the client
-        }
         val label = try {
             device.deviceName?.takeIf { it.isNotBlank() } ?: device.deviceAddress
         } catch (e: Exception) {
             device.deviceAddress
         }
+        // Attempt 0: plain device-address join (no credential). Attempt 1
+        // (only after a refusal): join by the known group name+password,
+        // for groups created with WifiP2pConfig.Builder (DIRECT-FlameTV).
+        val config: WifiP2pConfig? = if (attempt == 0) {
+            WifiP2pConfig().apply {
+                deviceAddress = device.deviceAddress
+                wps.setup = 0 // WpsInfo.DISABLED (constant not in this SDK)
+                groupOwnerIntent = 0 // prefer to stay the client
+            }
+        } else {
+            try {
+                WifiP2pConfig.Builder()
+                    .setDeviceAddress(android.net.MacAddress.fromString(device.deviceAddress.uppercase()))
+                    .setNetworkName(GROUP_NAME)
+                    .setPassphrase(GROUP_PASSPHRASE)
+                    .build()
+            } catch (t: Throwable) {
+                null
+            }
+        }
+        if (config == null) {
+            connecting = false
+            return
+        }
         _state.update { it.copy(message = "Connecting to $label…") }
         m.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() { refreshConnection() }
             override fun onFailure(reason: Int) {
-                connecting = false
-                _state.update { it.copy(message = failureText("connect", reason)) }
+                if (attempt == 0 && !_state.value.groupFormed) {
+                    connectAttempt(context, device, 1)
+                } else {
+                    connecting = false
+                    _state.update { it.copy(message = failureText("connect", reason)) }
+                }
             }
         })
     }

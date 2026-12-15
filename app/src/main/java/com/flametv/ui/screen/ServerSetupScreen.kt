@@ -246,7 +246,8 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             "Direct link (phone ↔ TV): " + when {
                 !hasDirectPerm -> "permission needed (one-time button below)"
                 direct.isGroupOwner ->
-                    "broadcasting at http://${direct.ownerAddress ?: "192.168.49.1"}:8100 - the TV can connect"
+                    "broadcasting ${DirectLink.GROUP_NAME} (password ${DirectLink.GROUP_PASSPHRASE}) " +
+                        "at http://${direct.ownerAddress ?: "192.168.49.1"}:8100 - the TV can connect"
                 direct.groupFormed ->
                     "connected to ${direct.ownerAddress ?: "phone"} - library syncs over this link"
                 direct.broadcasting -> "broadcast starting…"

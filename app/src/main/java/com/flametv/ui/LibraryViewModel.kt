@@ -25,6 +25,8 @@ import com.flametv.server.ServerAuth
 import com.flametv.server.ServiceDiscovery
 import com.flametv.update.ReleaseInfo
 import com.flametv.update.UpdateChecker
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -129,7 +132,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun onDirectStateChanged(st: DirectState) {
         val owner = st.ownerAddress
         if (st.groupFormed && !st.isGroupOwner && !owner.isNullOrBlank()) {
-            val url = "http://$owner:${MediaServerService.PORT}"
+            // Prefer the phone's full Termux server over the direct link
+            // (:8000 - carries incomplete titles via /library/torrents and
+            // Play-now streaming) and fall back to its built-in app server
+            // (:8100 - finished files only) when Termux is not serving the
+            // p2p address. Without this preference the TV library shows
+            // only the ~10 completed files.
+            val termuxUrl = "http://$owner:8000"
+            val url = if (probeTermux(owner)) termuxUrl
+                else "http://$owner:${MediaServerService.PORT}"
             if (appliedDirectUrl == url) return
             appliedDirectUrl = url
             val direct = preferences.settings.first().copy(serverUrl = url)
@@ -147,6 +158,30 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 autoSetupAndSync()
             }
         }
+    }
+
+    /** True when the phone's Termux server answers on the direct address.
+     *  Retried briefly: its p2p binder starts a few seconds after the
+     *  group forms, roughly in step with this TV connecting. */
+    private suspend fun probeTermux(owner: String): Boolean {
+        repeat(3) {
+            val ok = withContext(Dispatchers.IO) { probeOk("http://$owner:8000/healthz") }
+            if (ok) return true
+            delay(1_000)
+        }
+        return false
+    }
+
+    private fun probeOk(url: String): Boolean = try {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 1_500
+        conn.readTimeout = 1_500
+        conn.instanceFollowRedirects = false
+        val ok = conn.responseCode in 200..299
+        conn.disconnect()
+        ok
+    } catch (e: Exception) {
+        false
     }
 
     /** Manual "Reconnect direct link" (Server Setup): phone re-broadcasts,
