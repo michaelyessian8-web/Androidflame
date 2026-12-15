@@ -152,6 +152,12 @@ def _transcode_ladder(target_w):
 class RangeRequestHandler(SimpleHTTPRequestHandler):
     server_version = "FlameTV/1.0"
     sys_version = ""
+    # HTTP/1.1 keep-alive: ExoPlayer reuses one connection for its many
+    # Range requests instead of a fresh TCP handshake per request. Every
+    # response path sets Content-Length, except the intentionally
+    # close-delimited transcode / growing-stream bodies, which set
+    # close_connection explicitly.
+    protocol_version = "HTTP/1.1"
 
     # Correct MIME types for every container FlameTV plays, so Media3/ExoPlayer
     # (and browsers) receive the right type even for extensions Python's
@@ -286,11 +292,38 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         # Self-contained copy (stdlib copyfile signature differs between
         # Python versions). Limits output to the negotiated Range when
         # one is active; otherwise copies the whole source.
+        # Fast path: os.sendfile() straight from file to socket (zero
+        # copy, no Python-level looping) when both are real FDs; falls
+        # back to 1 MiB chunked reads on any error. The shared file
+        # offset means a mid-copy fallback continues seamlessly.
         remaining = getattr(self, "_range_remaining", None)
         if remaining is None:
             remaining = length
+        use_sendfile = hasattr(os, "sendfile")
+        out_fd = src_fd = None
+        if use_sendfile:
+            try:
+                out_fd = self.request.fileno()
+                src_fd = source.fileno()
+                outputfile.flush()  # headers must hit the wire first
+            except (AttributeError, OSError, ValueError):
+                use_sendfile = False
         while remaining is None or remaining > 0:
-            to_read = 64 * 1024 if remaining is None else min(64 * 1024, remaining)
+            if use_sendfile:
+                try:
+                    want = remaining if remaining is not None else 1 << 30
+                    n = os.sendfile(out_fd, src_fd, None, want)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                except (OSError, ValueError):
+                    use_sendfile = False
+                    continue
+                if n == 0:
+                    break
+                if remaining is not None:
+                    remaining -= n
+                continue
+            to_read = 1024 * 1024 if remaining is None else min(1024 * 1024, remaining)
             chunk = source.read(to_read)
             if not chunk:
                 break
@@ -540,6 +573,8 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
             return
 
@@ -596,6 +631,10 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Cache-Control", "no-store")
+            # Close-delimited body (no Content-Length): with HTTP/1.1
+            # keep-alive the client must be told the connection ends.
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
             try:
                 if first:
@@ -796,11 +835,16 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         # No Range: ExoPlayer's initial progressive request. Stream live,
         # including bytes downloaded after the response starts.
         self._range_remaining = None
+        # The growing loop may end early at the download frontier with
+        # fewer bytes than Content-Length promises, so this response is
+        # always close-delimited under HTTP/1.1 keep-alive.
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
         self.end_headers()
         if self.command == "HEAD":
             handle.close()
@@ -984,6 +1028,9 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
     """
 
     daemon_threads = True
+    # ExoPlayer opens bursts of parallel Range connections; the stdlib
+    # listen backlog of 5 drops SYNs under load. 128 costs nothing.
+    request_queue_size = 128
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
