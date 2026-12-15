@@ -58,6 +58,79 @@ except Exception as _streams_error:  # noqa: BLE001
 # --------------------------------------------------------------------------
 
 _PROBE_CACHE = {}
+
+# Live transcode encoders, pid -> {"proc", "last_out", "started"}. The
+# reaper thread kills any encoder that stops producing output (a wedged
+# decoder can otherwise spin at 100% CPU forever, as happened once for
+# 25 minutes) plus any stray/orphaned ffmpeg burning CPU that this
+# server spawned but lost track of.
+_active_transcodes = {}
+
+
+def _kill_proc(proc, why):
+    try:
+        sys.stderr.write("[serve_library] transcode reaper: %s (pid %s)\n" % (why, proc.pid))
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+            return
+        except Exception:
+            pass
+        proc.kill()
+    except Exception:
+        pass
+
+
+def start_transcode_reaper():
+    def _run():
+        while True:
+            time.sleep(30)
+            now = time.time()
+            for pid, info in list(_active_transcodes.items()):
+                proc = info["proc"]
+                if proc.poll() is not None:
+                    _active_transcodes.pop(pid, None)
+                elif now - info["last_out"] > 180:
+                    _active_transcodes.pop(pid, None)
+                    _kill_proc(proc, "encoder stalled (no output for 180s)")
+            # Sweep /proc for ffmpeg we spawned but no longer track (or
+            # orphans reparented to init that already burned >2 min CPU).
+            try:
+                ticks = os.sysconf("SC_CLK_TCK")
+                entries = os.listdir("/proc")
+            except (OSError, ValueError):
+                continue
+            for name in entries:
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                if pid in _active_transcodes:
+                    continue
+                try:
+                    with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                        argv0 = fh.read().split(b"\0", 1)[0]
+                    if os.path.basename(argv0) != b"ffmpeg":
+                        continue
+                    with open("/proc/%d/stat" % pid) as fh:
+                        parts = fh.read().rsplit(") ", 1)[-1].split()
+                    ppid = int(parts[1])
+                    cpu_s = (int(parts[11]) + int(parts[12])) / ticks
+                except (OSError, ValueError, IndexError):
+                    continue
+                if ppid == os.getpid() or (ppid == 1 and cpu_s > 120):
+                    try:
+                        sys.stderr.write(
+                            "[serve_library] transcode reaper: killing stray ffmpeg pid %d (ppid %d, cpu %.0fs)\n"
+                            % (pid, ppid, cpu_s))
+                        sys.stderr.flush()
+                        os.kill(pid, 15)
+                    except OSError:
+                        pass
+    threading.Thread(target=_run, name="transcode-reaper", daemon=True).start()
 _PROBE_LOCK = threading.Lock()
 _HW_ENCODE_OK = None
 _TEXT_SUB_CODECS = {"subrip", "ass", "ssa", "mov_text", "text", "webvtt", "ttml"}
@@ -627,6 +700,12 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self.connection.settimeout(30)
         except OSError:
             pass
+        # Register with the transcode reaper: if this encoder stops
+        # producing output (wedged decoder spinning at 100% CPU), the
+        # reaper kills it even if this handler thread is stuck.
+        _active_transcodes[proc.pid] = {
+            "proc": proc, "last_out": time.time(), "started": time.time(),
+        }
         try:
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
@@ -649,11 +728,15 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
                     chunk = os.read(proc.stdout.fileno(), 256 * 1024)
                     if not chunk:
                         break
+                    info = _active_transcodes.get(proc.pid)
+                    if info is not None:
+                        info["last_out"] = time.time()
                     self.wfile.write(chunk)
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass  # client went away - normal for channel surfing
         finally:
+            _active_transcodes.pop(proc.pid, None)
             try:
                 proc.stdout.close()
             except Exception:
@@ -1108,6 +1191,7 @@ def main():
           f"serving {os.path.abspath(args.directory)} - {auth}", flush=True)
     start_health_watchdog(args.bind, args.port)
     start_stream_gc()
+    start_transcode_reaper()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
