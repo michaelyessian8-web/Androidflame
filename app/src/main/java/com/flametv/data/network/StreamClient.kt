@@ -5,6 +5,7 @@ import okhttp3.Credentials
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -56,6 +57,7 @@ object StreamClient {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
+        .proxySelector(AppNet.proxySelector)
         .build()
 
     private fun base(settings: ServerSettings): HttpUrl {

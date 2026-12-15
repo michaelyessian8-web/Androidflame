@@ -8,6 +8,7 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.flametv.data.network.PrivateHosts
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -51,6 +52,7 @@ object UpdateChecker {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .proxySelector(AppNet.proxySelector)
         // Network interceptor sees every redirect hop too: refuse any
         // hop that is not HTTPS to an allowed GitHub host, so a hostile
         // or compromised redirect can never steer the APK download.
@@ -74,6 +76,7 @@ object UpdateChecker {
     private val lanClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .proxySelector(AppNet.proxySelector)
         .addNetworkInterceptor { chain ->
             val url = chain.request().url
             if (url.scheme !in setOf("http", "https") || !PrivateHosts.isPrivateOrLoopback(url.host)) {

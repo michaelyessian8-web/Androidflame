@@ -72,6 +72,7 @@ import okhttp3.Interceptor
 import java.io.File
 import java.net.URLDecoder
 import java.util.Locale
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -501,6 +502,7 @@ fun PlayerScreen(
                     })
                 }
             }
+            .proxySelector(AppNet.proxySelector)
             .build()
         val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
         ExoPlayer.Builder(context)

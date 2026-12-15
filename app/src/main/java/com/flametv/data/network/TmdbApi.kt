@@ -1,6 +1,7 @@
 package com.flametv.data.network
 
 import com.google.gson.annotations.SerializedName
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
@@ -166,6 +167,7 @@ object TmdbClient {
     private val okHttp = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .proxySelector(AppNet.proxySelector)
         .build()
 
     val api: TmdbApi by lazy {

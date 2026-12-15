@@ -7,6 +7,7 @@ import com.flametv.data.network.TmdbClient
 import com.flametv.data.network.VirtualFolderCrawler
 import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -148,6 +149,7 @@ class MediaRepository(private val dao: MediaItemDao) {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .proxySelector(AppNet.proxySelector)
             .build()
             .newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()

@@ -47,6 +47,12 @@ data class DirectState(
  * streaming as on the home LAN - while the built-in server rebinds onto
  * the p2p interface (MediaServerService.rebind) as a fallback.
  *
+ * On the TV client the app also binds its sockets to the p2p network
+ * and routes internet hosts through the phone's SOCKS5 proxy
+ * (see AppNet), so sync/playback work even when a dead Ethernet would
+ * otherwise win the default-network race, and TMDB/updates/posters
+ * load with no router at all.
+ *
  * Automated by default (see [autoStart]): the phone starts broadcasting
  * whenever its built-in server runs, and a TV keeps searching and
  * auto-connects to the phone as soon as it appears (and again after any
@@ -212,6 +218,9 @@ object DirectLink {
             // built-in server so it listens on (or drops) 192.168.49.1.
             if (owner && !wasOwner) MediaServerService.rebind(app)
             if (!formed && wasOwner) MediaServerService.rebind(app)
+            // TV client: bind sockets to the p2p network (AppNet) so the
+            // direct link is actually used for sync/playback/proxy.
+            AppNet.syncBinding(app)
         }
     }
 

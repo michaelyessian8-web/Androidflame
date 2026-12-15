@@ -55,6 +55,7 @@ import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.screen.DiscoverScreen
 import com.flametv.ui.screen.DetailsScreen
 import com.flametv.ui.screen.HomeScreen
+import com.flametv.ui.screen.InternetScreen
 import com.flametv.ui.screen.LibraryScreen
 import com.flametv.ui.screen.PlayerScreen
 import com.flametv.ui.screen.SearchScreen
@@ -93,6 +94,7 @@ private fun railDestinationsFor(isTelevision: Boolean): List<RailDestination> = 
     add(RailDestination("tv", "TV Shows", "▤"))
     // Manual Sync button on TV: rediscover host + re-sync library
     add(RailDestination("sync", "Sync Library", "⟳"))
+    add(RailDestination("internet", "Internet", "◎"))
     add(RailDestination("settings", "Server Setup", "⚙"))
 }
 
@@ -219,7 +221,15 @@ private fun FlameTvApp() {
                 )
             }
             composable("settings") {
-                ServerSetupScreen(viewModel = viewModel)
+                ServerSetupScreen(
+                    viewModel = viewModel,
+                    onOpenInternet = {
+                        navController.navigate("internet") { launchSingleTop = true }
+                    }
+                )
+            }
+            composable("internet") {
+                InternetScreen(viewModel = viewModel)
             }
             composable(
                 route = "details/{itemId}",

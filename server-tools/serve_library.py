@@ -892,6 +892,45 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _send_text(self, text, code=200):
+        body = text.encode("utf-8", "replace")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _proxy_log_path(self):
+        # direct_proxy.py (started by media_binds_watcher.py) logs next
+        # to this script; the TV's Internet page tails + clears it here.
+        return os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "direct_proxy.log"
+        )
+
+    def _proxy_log(self, clear):
+        path = self._proxy_log_path()
+        if clear:
+            try:
+                open(path, "w").close()
+            except OSError as error:
+                self._send_text("could not clear proxy log: %s\n" % error, 500)
+                return
+            self._send_text("proxy log cleared\n")
+            return
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 262144))
+                text = fh.read().decode("utf-8", "replace")
+            lines = text.splitlines()[-300:]
+            body = ("\n".join(lines) + "\n") if lines else "(proxy log is empty)\n"
+        except OSError:
+            body = "(no direct_proxy.log yet - the phone-side proxy has not run)\n"
+        self._send_text(body)
+
     def _read_json_body(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1122,6 +1161,10 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         clean = self.path.split("?", 1)[0].rstrip("/")
+        if clean == "/proxy-log/clear":
+            if self._require_auth():
+                self._proxy_log(True)
+            return
         if not clean.startswith("/stream/"):
             self.send_error(404)
             return
@@ -1141,6 +1184,10 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") == "/privacy/status":
             if self._require_auth():
                 self._privacy_status()
+            return
+        if self.path.split("?", 1)[0].rstrip("/") == "/proxy-log":
+            if self._require_auth():
+                self._proxy_log(False)
             return
         if self.path.split("?", 1)[0].rstrip("/") == "/library/torrents":
             if self._require_auth():

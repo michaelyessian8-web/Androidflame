@@ -3,6 +3,7 @@ package com.flametv.data.network
 import com.flametv.data.parser.TorrentFilenameParser
 import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -31,6 +32,7 @@ class VirtualFolderCrawler(
         .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
+        .proxySelector(AppNet.proxySelector)
         .build()
 
     suspend fun crawl(baseUrl: String): List<DiscoveredFile> {

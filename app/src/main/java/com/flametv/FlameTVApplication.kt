@@ -4,6 +4,7 @@ import android.app.Application
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -18,6 +19,7 @@ class FlameTVApplication : Application() {
         val okHttp = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .proxySelector(AppNet.proxySelector)
             .build()
         val imageLoader = ImageLoader.Builder(this)
             .okHttpClient(okHttp)

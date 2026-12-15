@@ -1,5 +1,6 @@
 package com.flametv.data.network
 
+import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -25,6 +26,7 @@ object ExternalCatalog {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
+        .proxySelector(AppNet.proxySelector)
         .build()
 
     private fun getJson(url: String): String {

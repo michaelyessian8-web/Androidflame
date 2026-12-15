@@ -65,7 +65,10 @@ import com.flametv.ui.theme.TextSecondary
  * media server (start/stop). Manual URL entry is under "Advanced" only.
  */
 @Composable
-fun ServerSetupScreen(viewModel: LibraryViewModel) {
+fun ServerSetupScreen(
+    viewModel: LibraryViewModel,
+    onOpenInternet: () -> Unit = {}
+) {
     val context = LocalContext.current
     val saved by viewModel.settings.collectAsState()
     val status by viewModel.syncStatus.collectAsState()
@@ -249,7 +252,8 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             ) { Text("Stop built-in server", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         }
 
-        // Direct link (Wi-Fi Direct phone <-> TV, no router / no internet) --
+        // Direct link (Wi-Fi Direct phone <-> TV, no router needed;
+        // internet on the TV rides the phone's SOCKS5 proxy) --
         Text(
             "Direct link (phone ↔ TV): " + when {
                 !hasDirectPerm -> "permission needed (one-time button below)"
@@ -257,7 +261,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
                     "broadcasting ${DirectLink.GROUP_NAME} (password ${DirectLink.GROUP_PASSPHRASE}) " +
                         "at ${FlameServer.baseForHost(direct.ownerAddress ?: FlameServer.DIRECT_HOST)} - the TV can connect"
                 direct.groupFormed ->
-                    "connected to ${direct.ownerAddress ?: "phone"} - library syncs over this link"
+                    "connected to ${direct.ownerAddress ?: "phone"} - library + internet via the phone"
                 direct.broadcasting -> "broadcast starting…"
                 direct.searching -> "searching for the phone… (automatic - keeps trying)"
                 else -> "off (automatic on this device type)"
@@ -268,10 +272,11 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             "Fully automatic: on the phone, the direct broadcast starts with " +
                 "the built-in server; on the TV, FlameTV searches by itself, joins " +
                 "the phone, points at ${FlameServer.DIRECT_BASE} and syncs - and " +
-                "reconnects by itself if the link drops. No router, no internet " +
-                "and no repeater app needed; this link never touches your home " +
-                "network or the internet. If it ever fails to come up, use " +
-                "Reconnect below.",
+                "reconnects by itself if the link drops. No router and no " +
+                "repeater app needed - and while direct-connected, the TV's " +
+                "internet (TMDB, updates, posters) rides through the phone's " +
+                "built-in proxy on this same link. If it ever fails to come " +
+                "up, use Reconnect below.",
             color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp
         )
         if (direct.message.isNotBlank()) {
@@ -317,6 +322,12 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
                 )
             }
         }
+        Button(
+            onClick = onOpenInternet,
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+            modifier = Modifier.height(50.dp)
+                .tvActivate { onOpenInternet() }
+        ) { Text("Internet & proxy logs", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         // Manual peer pick: only needed if automation found the wrong device
         // (or none) - tapping one connects to it directly.
         if (hasDirectPerm && !direct.groupFormed && direct.peers.isNotEmpty()) {
