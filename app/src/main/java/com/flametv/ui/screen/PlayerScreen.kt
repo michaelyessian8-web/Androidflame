@@ -30,6 +30,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -198,6 +199,49 @@ private fun compatibleStreamUrl(url: String, resumeMs: Long, maxWidth: Int): Str
 }
 
 /**
+ * Single-active-player registry: only one ExoPlayer may stream at a
+ * time across the whole app. Claiming a slot releases the previous
+ * player first, so opening a new title (or an Up Next episode) closes
+ * the old stream — LAN sockets and server transcode slots included —
+ * instead of letting two instances overlap.
+ */
+private object ActivePlayerRegistry {
+    @Volatile private var current: ExoPlayer? = null
+    @Volatile private var owner: Any? = null
+
+    @Synchronized
+    fun claim(player: ExoPlayer, token: Any) {
+        val prev = current
+        if (prev != null && prev !== player && owner !== token) {
+            runCatching { prev.release() }
+        }
+        current = player
+        owner = token
+    }
+
+    @Synchronized
+    fun release(player: ExoPlayer, token: Any) {
+        if (current === player && owner === token) {
+            current = null
+            owner = null
+        }
+    }
+}
+
+/** Human-readable failure text for the error panel, by Media3 errorCode. */
+private fun friendlyPlayerError(error: PlaybackException): String {
+    return when (error.errorCode) {
+        in 1001..1004 -> "The file couldn't be read. It may be incomplete or damaged — try re-downloading it, or play the compatible stream."
+        2001 -> "The server returned an error. Check that the phone library server is running, then tap Retry."
+        2002, 2003 -> "Couldn't reach the library server. Check the connection and that the server is running, then tap Retry — playback resumes where it stopped."
+        2004 -> "The server sent something unexpected instead of video. Tap Retry to try again."
+        in 3001..3004 -> "This device can't decode this video format. Play the compatible stream below to re-encode it on the server."
+        in 4001..4004 -> "Playback failed while rendering. Tap Retry to resume."
+        else -> "Playback failed (error ${error.errorCode}). Tap Retry to resume where it stopped."
+    }
+}
+
+/**
  * Offline playback on the phone host: if a library file downloaded by
  * the autodownloader exists in the shared library folder
  * (/storage/emulated/0/FlameTV), return it so the player can open it
@@ -286,6 +330,24 @@ fun PlayerScreen(
     }
     var showNext by remember(item.id) { mutableStateOf(false) }
     var hint by remember { mutableStateOf("") }
+    // Only one playback instance may be active at a time (any title):
+    // creating a player claims the registry slot and releases the
+    // previous player first, so two streams can never overlap.
+    val instanceToken = remember { Any() }
+    // Last good position, sampled while playing; auto-recovery and the
+    // Retry button resume from here instead of restarting the title.
+    var lastPositionMs by remember(item.id) { mutableLongStateOf(0L) }
+    // One-shot seek target applied on the next STATE_READY (after an
+    // auto-retry re-prepare or a manual Retry).
+    var pendingSeekMs by remember(item.id) { mutableLongStateOf(0L) }
+    // Auto-recovery attempts used in the current hiccup burst; reset
+    // after ~10s of healthy playback (see the sampler below).
+    var autoRetryCount by remember(item.id) { mutableIntStateOf(0) }
+    var healthyTicks by remember(item.id) { mutableIntStateOf(0) }
+    // The exact MediaItem the player was built with, reused to
+    // re-prepare after an error without losing subtitles/MIME type.
+    var currentMediaItem by remember(item.id) { mutableStateOf<MediaItem?>(null) }
+
     var playbackError by remember(item.id, startFromBeginning) { mutableStateOf("") }
     // Last known position to resume from, captured once for this playback
     // session. Finished items report 0 (see MediaItemEntity.resumePositionMs),
@@ -505,12 +567,22 @@ fun PlayerScreen(
                         )
                     )
                 }
-                setMediaItem(mediaBuilder.build())
+                val builtItem = mediaBuilder.build()
+                // Kept for error recovery: re-preparing this exact item
+                // preserves subtitle configurations and MIME type.
+                currentMediaItem = builtItem
+                setMediaItem(builtItem)
                 prepare()
                 playWhenReady = true
                 // No seek here: seeking before STATE_READY can be dropped
                 // by the player. The resume seek happens once, on READY,
                 // in the listener below.
+            }
+            .also { created ->
+                // Single active playback: release any previous player
+                // before this one starts streaming.
+                ActivePlayerRegistry.claim(created, instanceToken)
+                created
             }
     }
 
@@ -576,6 +648,16 @@ fun PlayerScreen(
                     playbackReachedReady = true
                     playbackError = ""
                     codecError = false
+                    // Recovery seek: after an auto-retry or manual Retry we
+                    // re-prepared from scratch; jump back to where playback
+                    // died instead of restarting the title.
+                    if (pendingSeekMs > 0) {
+                        val target = pendingSeekMs
+                        pendingSeekMs = 0
+                        if (player.duration <= 0 || target < player.duration) {
+                            player.seekTo(target)
+                        }
+                    }
                     if (!resumeSeekDone && effectiveResumeMs > 0) {
                         resumeSeekDone = true
                         // Guard against a stale saved position past the
@@ -604,7 +686,10 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                playbackError = error.message ?: "Playback error (code ${error.errorCode})"
+                // Remember exactly where playback died so recovery (auto
+                // or manual) resumes from the same spot.
+                val pos = player.currentPosition.takeIf { it > 0 } ?: lastPositionMs
+                if (pos > 0) lastPositionMs = pos
                 // Auto-switch to the server-transcoded (?tr=1) stream only for
                 // files that are actually an unsupported codec on this device
                 // (HEVC 10-bit/AV1/VP9 by stream MIME or filename) AND the error
@@ -618,15 +703,35 @@ fun PlayerScreen(
                     useTranscoded = true
                     playbackError = ""
                     hint = "Re-encoding a compatible stream…"
-                } else {
-                    // Only offer the compatible stream when this device
-                    // genuinely cannot decode the source: never for native
-                    // H.264, and never after playback already started fine
-                    // (a mid-stream error is transient -> Retry is enough).
-                    codecError = !playbackReachedReady && !useTranscoded &&
-                        isCodecError(error) &&
-                        !isNativeH264(item.fileName, item.url, sourceVideoMime)
+                    return
                 }
+                // Auto-fix transport/parser hiccups: re-prepare the same
+                // stream and resume from the same position. Bounded to 2
+                // attempts per burst (budget reset after healthy playback).
+                val retryable = error.errorCode in 2001..2004 ||
+                    error.errorCode in 1001..1004
+                if (retryable && autoRetryCount < 2 && currentMediaItem != null) {
+                    autoRetryCount++
+                    playbackError = ""
+                    pendingSeekMs = pos
+                    hint = "Connection hiccup — resuming…"
+                    runCatching {
+                        player.setMediaItem(currentMediaItem!!)
+                        player.prepare()
+                        player.playWhenReady = true
+                    }
+                    return
+                }
+                // Retries exhausted (or not retryable): show a classified,
+                // actionable message instead of a raw exception string.
+                playbackError = friendlyPlayerError(error)
+                // Only offer the compatible stream when this device
+                // genuinely cannot decode the source: never for native
+                // H.264, and never after playback already started fine
+                // (a mid-stream error is transient -> Retry is enough).
+                codecError = !playbackReachedReady && !useTranscoded &&
+                    isCodecError(error) &&
+                    !isNativeH264(item.fileName, item.url, sourceVideoMime)
             }
         }
         player.addListener(listener)
@@ -637,6 +742,7 @@ fun PlayerScreen(
                 }
             }
             player.removeListener(listener)
+            ActivePlayerRegistry.release(player, instanceToken)
             player.release()
         }
     }
@@ -647,6 +753,22 @@ fun PlayerScreen(
             kotlinx.coroutines.delay(10_000)
             if (!transient && player.isPlaying && player.duration > 0) {
                 viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+            }
+        }
+    }
+
+    // Sample the playhead every 2s so auto-recovery resumes from the
+    // exact spot playback died at; ~10s of healthy playback resets the
+    // auto-retry budget for the next hiccup.
+    LaunchedEffect(player) {
+        while (true) {
+            kotlinx.coroutines.delay(2_000)
+            if (player.isPlaying && player.currentPosition > 0) {
+                lastPositionMs = player.currentPosition
+                if (++healthyTicks >= 5) {
+                    healthyTicks = 0
+                    autoRetryCount = 0
+                }
             }
         }
     }
@@ -913,25 +1035,31 @@ fun PlayerScreen(
                     modifier = Modifier.padding(top = 10.dp)
                 )
                 Text(
-                    "Check that the phone library server is running, then retry.",
+                    "Tap Retry to resume from where it stopped.",
                     color = Color(0xFFB3B3B3), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 6.dp)
                 )
                 Button(
                     onClick = {
                         playbackError = ""
+                        autoRetryCount = 0
+                        pendingSeekMs = lastPositionMs
                         runCatching {
-                            player.seekToDefaultPosition()
+                            currentMediaItem?.let { player.setMediaItem(it) }
                             player.prepare()
+                            player.playWhenReady = true
                         }
                     },
                     shape = RoundedCornerShape(8),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
                     modifier = Modifier.padding(top = 16.dp).focusRequester(retryFocus).tvActivate {
                         playbackError = ""
+                        autoRetryCount = 0
+                        pendingSeekMs = lastPositionMs
                         runCatching {
-                            player.seekToDefaultPosition()
+                            currentMediaItem?.let { player.setMediaItem(it) }
                             player.prepare()
+                            player.playWhenReady = true
                         }
                     }
                 ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
@@ -969,6 +1097,7 @@ fun PlayerScreen(
                             useTranscoded = false
                             codecError = false
                             playbackError = ""
+                            pendingSeekMs = lastPositionMs
                         },
                         shape = RoundedCornerShape(8),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
@@ -976,6 +1105,7 @@ fun PlayerScreen(
                             useTranscoded = false
                             codecError = false
                             playbackError = ""
+                            pendingSeekMs = lastPositionMs
                         }
                     ) { Text("▶  Play original stream", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 }
