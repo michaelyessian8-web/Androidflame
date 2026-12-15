@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
@@ -318,7 +317,9 @@ object DirectLink {
         saveLastPeer(device.deviceAddress)
         val config = WifiP2pConfig().apply {
             deviceAddress = device.deviceAddress
-            wps.setup = WpsInfo.DISABLED
+            // 0 = WpsInfo.DISABLED (constant not exposed in this SDK):
+            // no WPS prompt - the phone group accepts the join directly.
+            wps.setup = 0
             groupOwnerIntent = 0 // prefer to stay the client
         }
         val label = try {
