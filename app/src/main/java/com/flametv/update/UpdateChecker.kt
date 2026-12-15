@@ -245,22 +245,43 @@ object UpdateChecker {
         val tmpFile = File(dir, "$safeName.part")
 
         // Ordered candidates: LAN mirrors first (private hosts only),
-        // GitHub last. Each must pass the same verification.
-        val candidates = mutableListOf<Pair<OkHttpClient, String>>()
-        lanBaseUrls.forEach { base -> lanApkUrl(base)?.let { candidates += lanClient to it } }
-        candidates += client to release.apkUrl
+        // GitHub last. Each must pass verification appropriate to its
+        // source (see below).
+        val candidates = mutableListOf<Triple<OkHttpClient, String, Boolean>>()
+        lanBaseUrls.forEach { base ->
+            lanApkUrl(base)?.let { candidates += Triple(lanClient, it, true) }
+        }
+        candidates += Triple(client, release.apkUrl, false)
 
         var lastError: Exception? = null
-        for ((httpClient, url) in candidates) {
+        for ((httpClient, url, isLan) in candidates) {
             if (tmpFile.exists()) tmpFile.delete()
             try {
                 val (actualSha, bytes) = streamToFile(httpClient, url, tmpFile, onProgress)
                 val expected = release.sha256
-                check(expected == null || actualSha.equals(expected, ignoreCase = true)) {
-                    "Update checksum mismatch - refusing to install"
-                }
-                check(release.apkSize <= 0 || bytes == release.apkSize) {
-                    "Update size mismatch - incomplete download, refusing to install"
+                if (expected != null) {
+                    check(actualSha.equals(expected, ignoreCase = true)) {
+                        "Update checksum mismatch - refusing to install"
+                    }
+                } else if (isLan) {
+                    // Our releases publish no digest, and the LAN mirror
+                    // is built by a different CI run than the release
+                    // asset, so it is never byte-identical (size/hash
+                    // equality would always fail and force the slow
+                    // GitHub path). Accept it only when it is provably
+                    // the same build: signed by the same key as the
+                    // installed app and versionName equal to the tag.
+                    check(hasMatchingSigner(context, tmpFile)) {
+                        "LAN update signer mismatch - refusing to install"
+                    }
+                    val v = apkVersionName(context, tmpFile)
+                    check(v != null && v.equals(release.tagName.removePrefix("v"), ignoreCase = true)) {
+                        "LAN update version mismatch - refusing to install"
+                    }
+                } else {
+                    check(release.apkSize <= 0 || bytes == release.apkSize) {
+                        "Update size mismatch - incomplete download, refusing to install"
+                    }
                 }
                 if (!tmpFile.renameTo(outFile)) {
                     tmpFile.copyTo(outFile, overwrite = true)
@@ -286,6 +307,15 @@ object UpdateChecker {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+    }
+
+    /** versionName embedded in an APK file (for LAN-mirror verification). */
+    private fun apkVersionName(context: Context, apk: File): String? {
+        return try {
+            context.packageManager.getPackageArchiveInfo(apk.absolutePath, 0)?.versionName
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /**
