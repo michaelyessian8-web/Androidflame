@@ -28,6 +28,7 @@ import base64
 import hashlib
 import hmac
 import html
+import http.client
 import json
 import os
 import select
@@ -1159,7 +1160,127 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    # --- HTTP forward proxy -------------------------------------------
+    # The TV's system HTTP proxy is configured as this server
+    # (192.168.49.1:8000): its OS sends absolute-URI requests and
+    # CONNECT tunnels here for ALL internet traffic. Answering those
+    # here (origin-form library paths are unaffected) gives the TV
+    # internet over the direct link with zero TV-side configuration.
+    # Restricted to clients on the same /24 as the bind address, so
+    # the proxy is never reachable from beyond the local link.
+    def _proxy_allowed(self):
+        client = self.client_address[0]
+        bind = self.server.server_address[0]
+        if bind in ("127.0.0.1", "::1", "localhost"):
+            return client in ("127.0.0.1", "::1")
+        return client.rsplit(".", 1)[0] == bind.rsplit(".", 1)[0]
+
+    def _is_absolute_uri(self):
+        return self.path.startswith(("http://", "https://"))
+
+    def _proxy_http(self):
+        if not self._proxy_allowed():
+            self.send_error(403, "proxy restricted to the local network")
+            return
+        parts = urllib.parse.urlsplit(self.path)
+        if parts.scheme != "http" or not parts.hostname:
+            self.send_error(400, "only http absolute URIs (use CONNECT for https)")
+            return
+        body = None
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length:
+            if length > 16 * 1024 * 1024:
+                self.send_error(413, "proxy request too large")
+                return
+            body = self.rfile.read(length)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        headers = {
+            k: v for k, v in self.headers.items()
+            if k.lower() not in ("proxy-authorization", "proxy-connection",
+                                 "connection", "host", "content-length")
+        }
+        try:
+            conn = http.client.HTTPConnection(
+                parts.hostname, parts.port or 80, timeout=30)
+            conn.request(self.command, path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except OSError as e:
+            self.send_error(502, f"proxy upstream failed: {e}")
+            return
+        self.send_response(resp.status, resp.reason)
+        resp_len = resp.getheader("Content-Length")
+        for k, v in resp.getheaders():
+            if k.lower() in ("transfer-encoding", "connection",
+                             "keep-alive", "content-length",
+                             "server", "date"):  # send_response adds ours
+                continue
+            self.send_header(k, v)
+        if resp_len is not None:
+            self.send_header("Content-Length", resp_len)
+        else:
+            self.close_connection = True  # close-delimited body
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+        conn.close()
+
+    def do_CONNECT(self):
+        self.close_connection = True  # a tunnel never returns to HTTP
+        if not self._proxy_allowed():
+            self.send_error(403, "proxy restricted to the local network")
+            return
+        host, _, port_s = self.path.rpartition(":")
+        try:
+            port = int(port_s or 443)
+        except ValueError:
+            self.send_error(400, "bad CONNECT authority")
+            return
+        host = host.strip("[]")
+        try:
+            remote = socket.create_connection((host, port), timeout=15)
+        except OSError as e:
+            self.send_error(502, f"proxy upstream failed: {e}")
+            return
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+        self.wfile.flush()
+        client = self.connection
+        client.settimeout(None)
+        remote.settimeout(None)
+        try:
+            while True:
+                ready, _, _ = select.select([client, remote], [], [], 600)
+                if not ready:
+                    break  # idle 10 min: drop the tunnel
+                for sock in ready:
+                    data = sock.recv(65536)
+                    if not data:
+                        raise ConnectionAbortedError
+                    (remote if sock is client else client).sendall(data)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                remote.close()
+            except OSError:
+                pass
+
     def do_POST(self):
+        if self._is_absolute_uri():
+            self._proxy_http()
+            return
         clean = self.path.split("?", 1)[0].rstrip("/")
         if clean == "/proxy-log/clear":
             if self._require_auth():
@@ -1172,6 +1293,9 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self._do_stream_post()
 
     def do_GET(self):
+        if self._is_absolute_uri():
+            self._proxy_http()
+            return
         if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
             self._health()
             return
@@ -1219,6 +1343,9 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
                 super().do_GET()
 
     def do_HEAD(self):
+        if self._is_absolute_uri():
+            self._proxy_http()
+            return
         if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
             self._health()
             return
@@ -1368,7 +1495,15 @@ def main():
         RangeRequestHandler.credentials = (args.user, password)
 
     handler = partial(RangeRequestHandler, directory=args.directory)
-    httpd = FastThreadingHTTPServer((args.bind, args.port), handler)
+    try:
+        httpd = FastThreadingHTTPServer((args.bind, args.port), handler)
+    except OSError as e:
+        # Usually an orphaned previous instance (Termux kill) still holds
+        # the bind; the maintenance bot reaps it within a minute and
+        # runsv retries. One quiet line, not a traceback, in the log.
+        print(f"FlameTV server: cannot bind {args.bind}:{args.port}: {e} "
+              f"(orphan holding it? maintenance bot will reap)", flush=True)
+        return 1
     httpd.daemon_threads = True
     auth = "Basic auth ON" if password else "NO AUTH (trusted-LAN only!)"
     print(f"FlameTV library server on http://{args.bind}:{args.port} "

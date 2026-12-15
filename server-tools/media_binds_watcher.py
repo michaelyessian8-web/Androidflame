@@ -23,6 +23,8 @@ the phone. The proxy refuses every peer outside the bind's /24.
 import subprocess
 import time
 import os
+import signal
+import socket
 import sys
 
 HOME = os.path.expanduser("~")
@@ -97,12 +99,65 @@ def primary_lan():
         return None
 
 
+def reap_orphans():
+    """Kill PPID-1 leftovers of our own scripts from a previous watcher
+    incarnation (Termux kill / runsv restart). Supervised processes have
+    a live parent (runsv/watcher) and are never touched; orphans hold
+    :8000/:1080 binds hostage and cause 'Address already in use' flaps
+    until they are gone. Their supervised replacements spawn right
+    after, with the binds free."""
+    me = os.getpid()
+    killed = 0
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+            if not any(s in cmd for s in ("serve_library.py", "direct_proxy.py", "media_binds_watcher.py")):
+                continue
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        if ppid != 1:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed += 1
+            log(f"reaped PPID-1 orphan pid={pid} ({cmd.strip()[:90]})")
+        except OSError:
+            pass
+    if killed:
+        time.sleep(min(0.5 * killed, 2.0))  # let binds release before spawning
+
+
+def _proxy_answers(ip):
+    """True if a SOCKS5 greeting answers on ip:PROXY_PORT (an unsupervised
+    proxy instance from a previous watcher incarnation)."""
+    try:
+        with socket.create_connection((ip, int(PROXY_PORT)), timeout=1.5) as s:
+            s.sendall(b"\x05\x01\x00")
+            return s.recv(2) == b"\x05\x00"
+    except OSError:
+        return False
+
+
 def main():
     log(f"watcher starting (server={SERVER})")
     children = {}  # ip -> Popen
     proxy_children = {}  # ip -> Popen (SOCKS5 on the same addresses)
+    proxy_external = {}  # ip -> last adoption-probe time (unsupervised listener)
     logf = open(LOG, "ab", buffering=0)
     proxy_logf = open(PROXY_LOG, "ab", buffering=0)
+    reap_orphans()
     while True:
         try:
             lan = primary_lan()
@@ -149,8 +204,22 @@ def main():
                             proc.kill()
                     log(f"stopped proxy :{PROXY_PORT} on {ip} (iface gone or child exited rc={proc.poll()})")
                     del proxy_children[ip]
+            # SOCKS5 :1080 retired (app >=1.4.28 + the TV's system proxy
+            # both use the HTTP proxy on :8000 in serve_library).
+            # Adoption/spawn code below kept for manual re-enable only.
             for ip in sorted(desired):
-                if ip not in proxy_children:
+                if False and ip not in proxy_children:  # SOCKS retired: HTTP proxy on :8000
+                    # Adopt a live unsupervised proxy instead of spawning
+                    # a duplicate that dies with 'Address already in use'
+                    # (re-probe at most every 30 s; the maintenance bot
+                    # reaps the orphan, then we spawn supervised).
+                    last_probe = proxy_external.get(ip, 0)
+                    if time.time() - last_probe < 30 or _proxy_answers(ip):
+                        if ip not in proxy_external:
+                            log(f"proxy already listening on {ip}:{PROXY_PORT} - adopting, not spawning a duplicate")
+                        proxy_external[ip] = time.time()
+                        continue
+                    proxy_external.pop(ip, None)
                     proc = subprocess.Popen(
                         [PY, PROXY, "--bind", ip, "--port", PROXY_PORT],
                         stdout=proxy_logf, stderr=proxy_logf, cwd=TERMUX_HOME)

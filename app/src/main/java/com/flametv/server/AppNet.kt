@@ -33,8 +33,9 @@ import java.net.URI
  *    forces every socket (sync, playback, proxy) onto the direct link.
  * 2. Internet: the p2p network has no gateway, so the TV has no
  *    internet while direct-connected. Internet hosts (TMDB, GitHub,
- *    poster art) are routed through the phone's SOCKS5 proxy
- *    (192.168.49.1:1080, direct_proxy.py in Termux); phone-hosted
+ *    poster art) are routed through the phone's HTTP proxy
+ *    (192.168.49.1:8000 - the library server itself answers CONNECT
+ *    tunnels and absolute-URI requests); phone-hosted
  *    traffic (private/loopback hosts, incl. the :8000 library) always
  *    bypasses the proxy and goes direct.
  *
@@ -75,7 +76,7 @@ object AppNet {
     /**
      * Per-connection routing for every OkHttp client in the app:
      * private/loopback hosts -> direct; internet hosts -> the phone's
-     * SOCKS5 proxy while this device is a direct-link client; anything
+     * HTTP proxy (:8000 on the phone) while this device is a direct-link client; anything
      * else -> direct (normal routing).
      */
     val proxySelector: ProxySelector = object : ProxySelector() {
@@ -89,7 +90,7 @@ object AppNet {
                 noteRoute("$host -> proxy $proxyHost:${FlameServer.DIRECT_PROXY_PORT}")
                 return listOf(
                     Proxy(
-                        Proxy.Type.SOCKS,
+                        Proxy.Type.HTTP,
                         InetSocketAddress(proxyHost, FlameServer.DIRECT_PROXY_PORT)
                     )
                 )

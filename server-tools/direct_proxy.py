@@ -151,6 +151,17 @@ def handle(client, bind_ip):
                     pass
 
 
+def _proxy_answers(ip, port):
+    """True if a SOCKS5 proxy handshake answers on ip:port (ourselves,
+    from an earlier incarnation that outlived its watcher)."""
+    try:
+        with socket.create_connection((ip, port), timeout=2) as s:
+            s.sendall(b"\x05\x01\x00")
+            return s.recv(2) == b"\x05\x00"
+    except OSError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bind", default="192.168.49.1")
@@ -159,7 +170,17 @@ def main():
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((args.bind, args.port))
+    try:
+        srv.bind((args.bind, args.port))
+    except OSError as e:
+        # A previous incarnation (orphaned by a Termux kill) may still
+        # hold the port and be serving fine: exit cleanly instead of
+        # traceback-spamming the log the TV user reads.
+        if e.errno == 98 and _proxy_answers(args.bind, args.port):
+            log(f"another FlameTV proxy already listening on {args.bind}:{args.port} - exiting cleanly")
+            raise SystemExit(0)
+        log(f"FATAL: cannot bind {args.bind}:{args.port}: {e}")
+        raise SystemExit(1)
     srv.listen(64)
     log(f"SOCKS5 proxy listening on {args.bind}:{args.port} (direct-link internet for the TV)")
     while True:

@@ -54,7 +54,7 @@ import java.util.concurrent.TimeUnit
 /**
  * Dedicated page for the TV's internet-over-the-direct-link setup:
  * live status (direct link + proxy path), an internet self-test, the
- * phone-side SOCKS5 proxy log (tail of direct_proxy.log via
+ * phone-side proxy log (tail of direct_proxy.log via
  * GET /proxy-log on the phone server, with a clear button), and this
  * device's own routing decisions (the AppNet event ring).
  * Auto-refreshes the phone log every 5 s while the page is open.
@@ -210,7 +210,7 @@ fun InternetScreen(viewModel: LibraryViewModel) {
         )
         Text(
             "Internet path: " + when {
-                proxying -> "through the phone's SOCKS5 proxy at $proxyHost:${FlameServer.DIRECT_PROXY_PORT} (library traffic to the phone bypasses it)"
+                proxying -> "through the phone's HTTP proxy at $proxyHost:${FlameServer.DIRECT_PROXY_PORT} (library traffic to the phone bypasses it)"
                 direct.isGroupOwner -> "this phone serves the proxy - TVs on the direct link get internet through it"
                 else -> "this device's own network (connect the direct link to ride the phone's proxy)"
             },

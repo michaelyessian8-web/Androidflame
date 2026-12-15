@@ -253,7 +253,7 @@ fun ServerSetupScreen(
         }
 
         // Direct link (Wi-Fi Direct phone <-> TV, no router needed;
-        // internet on the TV rides the phone's SOCKS5 proxy) --
+        // internet on the TV rides the phone's HTTP proxy on :8000) --
         Text(
             "Direct link (phone ↔ TV): " + when {
                 !hasDirectPerm -> "permission needed (one-time button below)"

@@ -36,11 +36,16 @@ object FlameServer {
     /** Phone's Wi-Fi Direct group-owner address (no router needed). */
     const val DIRECT_HOST = "192.168.49.1"
 
-    /** SOCKS5 proxy port on the phone, on the direct-link address only:
-     *  a TV joined to the direct group has no gateway, so FlameTV routes
-     *  its internet hosts through the phone (see AppNet). Phone-hosted
-     *  traffic (192.168.49.1:8000) always bypasses the proxy. */
-    const val DIRECT_PROXY_PORT = 1080
+    /** HTTP proxy port on the phone: the SAME [PORT] as the library
+     *  server itself. The phone server answers absolute-URI requests
+     *  and CONNECT tunnels (same-/24 clients only), so a TV joined to
+     *  the direct group - which has no gateway - routes its internet
+     *  hosts through the phone at 192.168.49.1:8000 (see AppNet).
+     *  Phone-hosted traffic (192.168.49.1:8000 origin-form paths)
+     *  always bypasses the proxy and goes direct. Legacy builds used
+     *  a SOCKS5 proxy on :1080; that bind is retired in favour of the
+     *  one prewired port. */
+    const val DIRECT_PROXY_PORT = PORT
 
     /** Phone's usual home-LAN address. */
     const val LAN_HOST = "192.168.254.211"

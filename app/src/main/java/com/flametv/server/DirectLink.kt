@@ -48,7 +48,7 @@ data class DirectState(
  * the p2p interface (MediaServerService.rebind) as a fallback.
  *
  * On the TV client the app also binds its sockets to the p2p network
- * and routes internet hosts through the phone's SOCKS5 proxy
+ * and routes internet hosts through the phone's HTTP proxy (:8000)
  * (see AppNet), so sync/playback work even when a dead Ethernet would
  * otherwise win the default-network race, and TMDB/updates/posters
  * load with no router at all.
