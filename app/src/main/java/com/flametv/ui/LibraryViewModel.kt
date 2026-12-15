@@ -767,7 +767,17 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             _updateProgress.value = 0f
             _updateNeedsReinstall.value = false
             try {
-                val apk = UpdateChecker.downloadApk(app, release) { p ->
+                // Fast path first: the same APK mirrored on the phone's
+                // LAN server (:8000) downloads at local speed instead of
+                // crawling in from GitHub over the WAN/VPN. Fallback to
+                // GitHub is built into downloadApk.
+                val savedUrl = runCatching { preferences.settings.first().serverUrl }
+                    .getOrDefault("")
+                val lanBases = buildList {
+                    if (savedUrl.isNotBlank()) add(savedUrl)
+                    add("http://127.0.0.1:8000")
+                }.distinct()
+                val apk = UpdateChecker.downloadApk(app, release, lanBases) { p ->
                     _updateProgress.value = p
                 }
                 _updateProgress.value = null

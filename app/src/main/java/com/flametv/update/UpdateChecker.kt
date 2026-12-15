@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import com.flametv.data.network.PrivateHosts
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,7 +21,9 @@ data class ReleaseInfo(
     val apkUrl: String,
     val apkName: String,
     /** SHA-256 hex digest from the release asset, when GitHub provides one. */
-    val sha256: String? = null
+    val sha256: String? = null,
+    /** Release asset size in bytes when GitHub provides it (-1 = unknown). */
+    val apkSize: Long = -1
 )
 
 /**
@@ -60,6 +63,33 @@ object UpdateChecker {
         }
         .build()
 
+    /**
+     * Fast path: the same release APK mirrored on the home phone's LAN
+     * server (:8000/FlameTV.apk). Local download is orders of magnitude
+     * faster than GitHub over the WAN/VPN. Strictly private hosts only,
+     * checked on every redirect hop; the downloaded file must still pass
+     * the release SHA-256 (and size, when known) before it is used, and
+     * any failure falls back to the GitHub download.
+     */
+    private val lanClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .addNetworkInterceptor { chain ->
+            val url = chain.request().url
+            if (url.scheme !in setOf("http", "https") || !PrivateHosts.isPrivateOrLoopback(url.host)) {
+                throw IOException("Refusing LAN update download from ${url.scheme}://${url.host}")
+            }
+            chain.proceed(chain.request())
+        }
+        .build()
+
+    /** "<base>/FlameTV.apk" on port 8000 for a private/LAN base URL, else null. */
+    private fun lanApkUrl(base: String): String? {
+        val url = base.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
+        if (!PrivateHosts.isPrivateOrLoopback(url.host)) return null
+        return url.newBuilder().port(8000).encodedPath("/FlameTV.apk").build().toString()
+    }
+
     private fun isAllowedUpdateUrl(raw: String): Boolean {
         val url = raw.toHttpUrlOrNull() ?: return false
         return url.isHttps && url.host in ALLOWED_HOSTS
@@ -90,7 +120,8 @@ object UpdateChecker {
                 // GitHub publishes "sha256:<hex>" digests for release assets.
                 val digest = asset.optString("digest").substringAfter(':', "").lowercase()
                 val sha256 = digest.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
-                return ReleaseInfo(tagName = tag, apkUrl = url, apkName = name, sha256 = sha256)
+                val size = asset.optLong("size", -1L).takeIf { it > 0 } ?: -1L
+                return ReleaseInfo(tagName = tag, apkUrl = url, apkName = name, sha256 = sha256, apkSize = size)
             }
         }
         return null
@@ -143,13 +174,60 @@ object UpdateChecker {
     }
 
     /**
-     * Downloads the release APK into cache/updates. Call from IO.
-     * Downloads to a .part file, verifies size and (when the release
-     * published one) SHA-256, then atomically renames into place - a
-     * tampered, truncated or poisoned-cache APK is never installed.
-     * A cached file is only reused when it matches the expected digest.
+     * Streams [url] into [tmpFile] with [httpClient], returning the
+     * SHA-256 hex digest and byte count of what was written.
      */
-    fun downloadApk(context: Context, release: ReleaseInfo, onProgress: (Float) -> Unit): File {
+    private fun streamToFile(
+        httpClient: OkHttpClient,
+        url: String,
+        tmpFile: File,
+        onProgress: (Float) -> Unit
+    ): Pair<String, Long> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "FlameTV-Updater")
+            .build()
+        var copied = 0L
+        httpClient.newCall(req).execute().use { resp ->
+            check(resp.isSuccessful) { "Download failed: HTTP ${resp.code}" }
+            val body = resp.body ?: error("Empty response")
+            val total = body.contentLength().takeIf { it > 0 } ?: -1L
+            check(total <= MAX_APK_BYTES) { "Update too large, refusing" }
+            body.byteStream().use { input ->
+                tmpFile.outputStream().use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        output.write(buf, 0, read)
+                        digest.update(buf, 0, read)
+                        copied += read
+                        check(copied <= MAX_APK_BYTES) { "Update too large, refusing" }
+                        if (total > 0) onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                }
+            }
+        }
+        val sha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        return sha to copied
+    }
+
+    /**
+     * Downloads the release APK into cache/updates. Call from IO.
+     * Tries the LAN mirror(s) in [lanBaseUrls] first (fast, local), then
+     * the GitHub release URL. Downloads to a .part file, verifies the
+     * release SHA-256 (when published) and size (when known), then
+     * atomically renames into place - a tampered, truncated or
+     * poisoned-cache APK is never installed. A cached file is only
+     * reused when it matches the expected digest.
+     */
+    fun downloadApk(
+        context: Context,
+        release: ReleaseInfo,
+        lanBaseUrls: List<String> = emptyList(),
+        onProgress: (Float) -> Unit
+    ): File {
         require(isAllowedUpdateUrl(release.apkUrl)) { "Refusing update from untrusted URL" }
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val safeName = File(release.apkName).name
@@ -165,49 +243,40 @@ object UpdateChecker {
             outFile.delete() // cached copy does not match the release: refetch
         }
         val tmpFile = File(dir, "$safeName.part")
-        if (tmpFile.exists()) tmpFile.delete()
-        val digest = MessageDigest.getInstance("SHA-256")
-        val req = Request.Builder()
-            .url(release.apkUrl)
-            .header("User-Agent", "FlameTV-Updater")
-            .build()
-        try {
-            client.newCall(req).execute().use { resp ->
-                check(resp.isSuccessful) { "Download failed: HTTP ${resp.code}" }
-                val body = resp.body ?: error("Empty response")
-                val total = body.contentLength().takeIf { it > 0 } ?: -1L
-                check(total <= MAX_APK_BYTES) { "Update too large, refusing" }
-                var copied = 0L
-                body.byteStream().use { input ->
-                    tmpFile.outputStream().use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            output.write(buf, 0, read)
-                            digest.update(buf, 0, read)
-                            copied += read
-                            check(copied <= MAX_APK_BYTES) { "Update too large, refusing" }
-                            if (total > 0) onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
-                        }
-                    }
+
+        // Ordered candidates: LAN mirrors first (private hosts only),
+        // GitHub last. Each must pass the same verification.
+        val candidates = mutableListOf<Pair<OkHttpClient, String>>()
+        lanBaseUrls.forEach { base -> lanApkUrl(base)?.let { candidates += lanClient to it } }
+        candidates += client to release.apkUrl
+
+        var lastError: Exception? = null
+        for ((httpClient, url) in candidates) {
+            if (tmpFile.exists()) tmpFile.delete()
+            try {
+                val (actualSha, bytes) = streamToFile(httpClient, url, tmpFile, onProgress)
+                val expected = release.sha256
+                check(expected == null || actualSha.equals(expected, ignoreCase = true)) {
+                    "Update checksum mismatch - refusing to install"
                 }
-            }
-            val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-            val expected = release.sha256
-            check(expected == null || actual.equals(expected, ignoreCase = true)) {
-                "Update checksum mismatch - refusing to install"
-            }
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
+                check(release.apkSize <= 0 || bytes == release.apkSize) {
+                    "Update size mismatch - incomplete download, refusing to install"
+                }
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                onProgress(1f)
+                return outFile
+            } catch (e: Exception) {
+                // Wrong/stale mirror, dropped connection, checksum or
+                // size mismatch: discard and try the next source.
                 tmpFile.delete()
+                lastError = e
+                onProgress(0f)
             }
-        } catch (e: Exception) {
-            tmpFile.delete()
-            throw e
         }
-        onProgress(1f)
-        return outFile
+        throw lastError ?: IOException("Update download failed")
     }
 
     fun install(context: Context, apk: File) {
