@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -150,6 +151,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             preferences.save(direct, mirrorForHosting = false)
             _syncStatus.value = "Direct link to the phone at $url - syncing library…"
             syncVirtualFolder(direct, mirrorForHosting = false)
+            // The link just came up: the launch-time update check ran
+            // before the phone was reachable. Force a fresh check now so
+            // a mirror update downloads automatically over the direct
+            // link (bypassing the 6-hour throttle).
+            checkForUpdates(force = true)
         } else if (!st.groupFormed && appliedDirectUrl != null) {
             appliedDirectUrl = null
             val current = preferences.settings.first()
@@ -908,6 +914,19 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                             "download page (http://<phone-ip>:8000/download) or GitHub " +
                             "Releases. All updates after that install in place."
                     return@launch
+                }
+                // Keep the phone's library mirror current: TVs on LAN/direct
+                // link discover updates from THIS folder's FlameTV.apk +
+                // manifest, so replace it with the just-verified APK
+                // (same signer checked above). Best-effort: a TV install
+                // must never depend on the phone having write access here.
+                if (DeviceRole.canManageDownloads(app)) {
+                    runCatching {
+                        val mirror = File("/storage/emulated/0/FlameTV/FlameTV.apk")
+                        if (mirror.parentFile?.isDirectory == true) {
+                            apk.copyTo(mirror, overwrite = true)
+                        }
+                    }
                 }
                 _updateStatus.value = "Downloaded ${release.tagName} - confirm Install to finish updating."
                 UpdateChecker.install(app, apk)

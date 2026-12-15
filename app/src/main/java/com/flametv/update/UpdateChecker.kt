@@ -24,7 +24,10 @@ data class ReleaseInfo(
     /** SHA-256 hex digest from the release asset, when GitHub provides one. */
     val sha256: String? = null,
     /** Release asset size in bytes when GitHub provides it (-1 = unknown). */
-    val apkSize: Long = -1
+    val apkSize: Long = -1,
+    /** True when discovered via the phone LAN/direct-link mirror manifest
+     *  (no GitHub round-trip): eligible for fully automatic download. */
+    val fromLanMirror: Boolean = false
 )
 
 /**
@@ -133,7 +136,8 @@ object UpdateChecker {
                     apkUrl = "",
                     apkName = "FlameTV.apk",
                     sha256 = sha,
-                    apkSize = size
+                    apkSize = size,
+                    fromLanMirror = true
                 )
             } catch (e: Exception) {
                 // Mirror unreachable (server off, wrong IP): try next base.

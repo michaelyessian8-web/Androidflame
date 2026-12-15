@@ -66,6 +66,7 @@ import com.flametv.ui.theme.FlameTVTheme
 import com.flametv.ui.theme.SurfaceDark
 import com.flametv.server.DirectLink
 import com.flametv.server.MediaServerService
+import com.flametv.update.UpdateChecker
 import com.flametv.ui.theme.TextSecondary
 import com.flametv.ui.tvClickable
 
@@ -301,8 +302,20 @@ private fun FlameTvApp() {
         }
     }
 
-    // Automatic app update: downloaded in the background from GitHub
-    // Releases; only the final system Install confirmation needs a tap.
+    // Automatic app update: downloaded in the background; only the final
+    // system Install confirmation needs a tap. Releases discovered via
+    // the phone's LAN/direct-link mirror download by themselves (no tap,
+    // no internet) as soon as this screen is showing - never over the
+    // player, and never when the user already tapped "Later".
+    val lanRelease = latestRelease?.takeIf {
+        it.fromLanMirror && !isPlayer && dismissedUpdateTag != it.tagName
+    }
+    LaunchedEffect(lanRelease?.tagName, isPlayer) {
+        val rel = lanRelease ?: return@LaunchedEffect
+        if (updateProgress == null && UpdateChecker.canInstall(serverContext)) {
+            viewModel.downloadAndInstallUpdate(rel)
+        }
+    }
     latestRelease
         ?.takeIf { !isPlayer && dismissedUpdateTag != it.tagName }
         ?.let { release ->
@@ -311,7 +324,12 @@ private fun FlameTvApp() {
                 title = { Text("FlameTV ${release.tagName} is available") },
                 text = {
                     Column {
-                        Text("A newer version was downloaded from the internet. Install it now? Your library settings and watch progress are kept.")
+                        Text(
+                            if (release.fromLanMirror)
+                                "A newer version is available from the phone server and downloads automatically over your local/direct link. Only the final system Install confirmation needs a tap. Your library settings and watch progress are kept."
+                            else
+                                "A newer version was downloaded from the internet. Install it now? Your library settings and watch progress are kept."
+                        )
                         updateProgress?.let { p ->
                             Spacer(Modifier.height(16.dp))
                             LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
