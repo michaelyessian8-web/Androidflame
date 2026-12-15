@@ -122,6 +122,24 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             DirectLink.state.collect { onDirectStateChanged(it) }
         }
+        // Self-heal the :8100 fallback: if the direct link formed before
+        // the phone's Termux :8000 binder was ready, the TV settled for
+        // finished-files-only. Re-probe once a minute while a direct
+        // link is up on :8100 and upgrade to :8000 when it answers.
+        viewModelScope.launch {
+            while (isActive) {
+                delay(60_000)
+                val st = DirectLink.state.value
+                val applied = appliedDirectUrl ?: continue
+                if (!st.groupFormed || st.isGroupOwner) continue
+                if (!applied.endsWith(":${MediaServerService.PORT}")) continue
+                val owner = st.ownerAddress ?: continue
+                if (probeTermux(owner)) {
+                    appliedDirectUrl = null
+                    onDirectStateChanged(st)
+                }
+            }
+        }
     }
 
     /** Server URL currently applied because of an active direct link, so
