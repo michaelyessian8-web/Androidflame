@@ -112,24 +112,55 @@ private fun isCodecError(error: PlaybackException): Boolean {
 }
 
 /**
+ * True when the source is plain H.264 (video/avc) - a codec every phone/TV
+ * decodes natively, so the compatible-stream transcode is never needed.
+ * The actual stream MIME (from onTracksChanged) wins over filename hints.
+ */
+private fun isNativeH264(fileName: String, url: String, videoMime: String): Boolean {
+    if (videoMime == MimeTypes.VIDEO_H264) return true
+    val name = (fileName + " " + url).lowercase()
+    return name.contains("x264") || name.contains("h264") ||
+        name.contains("avc1") || name.contains(".avc.")
+}
+
+/**
  * Auto-switch to the server-transcoded (?tr=1) stream ONLY when the
  * failure is clearly an unsupported-source-codec case (e.g. HEVC Main10 /
  * AV1 / VP9 on a device whose MediaCodec rejects it) AND the source
- * filename/URL looks like such a codec. This prevents false positives on
- * plain H.264 files (e.g. Wildwood): a transient decoder/network glitch
- * on an H.264 file must NOT trigger the no-seek live transcode stream,
- * which would freeze/restart playback. Batman (x265/10bit) still
- * auto-switches.
+ * actually is such a codec. This prevents false positives on plain
+ * H.264 files (e.g. Wildwood): a transient decoder/network glitch on an
+ * H.264 file must NOT trigger the no-seek live transcode stream, which
+ * would freeze/restart playback. Batman (x265/10bit) still auto-switches.
+ *
+ * Two extra guards:
+ *  - If playback already reached READY, this device CAN decode the file;
+ *    any later error is transient and must never restart it transcoded.
+ *  - The real video MIME from the stream beats filename guessing:
+ *    video/avc (H.264) never switches; hevc/av01/vp9 may. The filename
+ *    heuristic is only a fallback before tracks are known.
  */
-private fun shouldAutoTranscode(error: PlaybackException, fileName: String, url: String): Boolean {
-    val name = (fileName + " " + url).lowercase()
-    val looksLikeHardCodec = name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
-        name.contains("10bit") || name.contains("10-bit") || name.contains("hi10") ||
-        name.contains("av01") || name.contains(" av1") || name.contains(".av1") ||
-        name.contains("vp9") || name.contains("vp09") || name.contains("hdr10") ||
-        name.contains("main10") || name.contains("hev1") || name.contains("hvc1") ||
-        name.contains("dovi") || name.contains("dolby vision")
-    if (!looksLikeHardCodec) return false
+private fun shouldAutoTranscode(
+    error: PlaybackException,
+    fileName: String,
+    url: String,
+    videoMime: String = "",
+    reachedReady: Boolean = false
+): Boolean {
+    if (reachedReady) return false
+    val hardMime = videoMime == MimeTypes.VIDEO_H265 || videoMime == MimeTypes.VIDEO_AV1 ||
+        videoMime == MimeTypes.VIDEO_VP9
+    if (videoMime.isNotBlank() && !hardMime) return false
+    if (!hardMime) {
+        if (isNativeH264(fileName, url, videoMime)) return false
+        val name = (fileName + " " + url).lowercase()
+        val looksLikeHardCodec = name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
+            name.contains("10bit") || name.contains("10-bit") || name.contains("hi10") ||
+            name.contains("av01") || name.contains(" av1") || name.contains(".av1") ||
+            name.contains("vp9") || name.contains("vp09") || name.contains("hdr10") ||
+            name.contains("main10") || name.contains("hev1") || name.contains("hvc1") ||
+            name.contains("dovi") || name.contains("dolby vision")
+        if (!looksLikeHardCodec) return false
+    }
     if (error.errorCode in 3001..3004) return true
     var cause: Throwable? = error
     while (cause != null) {
@@ -259,6 +290,12 @@ fun PlayerScreen(
     // also starts with English as preferred language), then the dropdown
     // lets the viewer override it.
     var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
+    // Actual video codec MIME from the stream (e.g. "video/avc") plus
+    // whether playback ever reached READY. Together they decide whether a
+    // decoder error may auto-switch to the compatible transcode: never
+    // for native H.264, never after successful playback started.
+    var sourceVideoMime by remember(item.id) { mutableStateOf("") }
+    var playbackReachedReady by remember(item.id) { mutableStateOf(false) }
     var showAudioMenu by remember(item.id) { mutableStateOf(false) }
     var englishForced by remember(item.id) { mutableStateOf(false) }
     val audioTrackRefs = remember(item.id) { mutableListOf<Pair<Tracks.Group, Int>>() }
@@ -459,6 +496,9 @@ fun PlayerScreen(
                 audioTrackRefs.clear()
                 val opts = mutableListOf<AudioTrackOption>()
                 for (group in tracks.groups) {
+                    if (group.type == C.TRACK_TYPE_VIDEO && sourceVideoMime.isBlank()) {
+                        sourceVideoMime = group.getTrackFormat(0).sampleMimeType.orEmpty()
+                    }
                     if (group.type != C.TRACK_TYPE_AUDIO) continue
                     for (i in 0 until group.length) {
                         val fmt = group.getTrackFormat(i)
@@ -494,6 +534,7 @@ fun PlayerScreen(
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
+                    playbackReachedReady = true
                     playbackError = ""
                     codecError = false
                     if (!resumeSeekDone && effectiveResumeMs > 0) {
@@ -527,18 +568,25 @@ fun PlayerScreen(
                 playbackError = error.message ?: "Playback error (code ${error.errorCode})"
                 // Auto-switch to the server-transcoded (?tr=1) stream only for
                 // files that are actually an unsupported codec on this device
-                // (HEVC 10-bit/AV1/VP9 by filename) AND the error is a decoder
-                // failure. This prevents plain H.264 (e.g. Wildwood) from being
-                // forced into the no-seek live transcode stream on a transient
-                // glitch, which caused freezing/restart. Manual "Play compatible
-                // stream" remains available on the error panel for real cases.
-                if (shouldAutoTranscode(error, item.fileName, item.url) && !useTranscoded) {
+                // (HEVC 10-bit/AV1/VP9 by stream MIME or filename) AND the error
+                // is a decoder failure AND playback never started. This prevents
+                // plain H.264 (e.g. Wildwood) from being forced into the no-seek
+                // live transcode stream on a transient glitch, which caused
+                // freezing/restart. Manual "Play compatible stream" remains on
+                // the error panel for genuine unsupported-codec failures.
+                if (shouldAutoTranscode(error, item.fileName, item.url, sourceVideoMime, playbackReachedReady) && !useTranscoded) {
                     codecError = true
                     useTranscoded = true
                     playbackError = ""
                     hint = "Re-encoding a compatible stream…"
                 } else {
-                    codecError = isCodecError(error)
+                    // Only offer the compatible stream when this device
+                    // genuinely cannot decode the source: never for native
+                    // H.264, and never after playback already started fine
+                    // (a mid-stream error is transient -> Retry is enough).
+                    codecError = !playbackReachedReady && !useTranscoded &&
+                        isCodecError(error) &&
+                        !isNativeH264(item.fileName, item.url, sourceVideoMime)
                 }
             }
         }
