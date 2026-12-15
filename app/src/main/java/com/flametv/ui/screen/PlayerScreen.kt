@@ -68,6 +68,8 @@ import com.flametv.ui.nextEpisodeAfter
 import com.flametv.ui.tvActivate
 import okhttp3.Credentials
 import okhttp3.Interceptor
+import java.io.File
+import java.net.URLDecoder
 import java.util.Locale
 import okhttp3.OkHttpClient
 import kotlin.math.max
@@ -195,6 +197,35 @@ private fun compatibleStreamUrl(url: String, resumeMs: Long, maxWidth: Int): Str
     return base + sep + "tr=1&w=$maxWidth" + start
 }
 
+/**
+ * Offline playback on the phone host: if a library file downloaded by
+ * the autodownloader exists in the shared library folder
+ * (/storage/emulated/0/FlameTV), return it so the player can open it
+ * directly with file:// - no media server, no Wi-Fi, no LAN hairpin.
+ * Play-now stream URLs (/stream/...) never match a library file, so
+ * transient streams are unaffected. On a TV there are no local files
+ * and this always returns null (server playback as before).
+ */
+private fun localLibraryFile(url: String, fileName: String): File? {
+    val root = File("/storage/emulated/0/FlameTV")
+    val rootPath = root.canonicalPath + File.separator
+    val rel = runCatching {
+        URLDecoder.decode(Uri.parse(url).path.orEmpty().trimStart('/'), "UTF-8")
+    }.getOrDefault("")
+    val names = LinkedHashSet<String>()
+    if (rel.isNotBlank()) names += rel
+    if (fileName.isNotBlank()) names += fileName
+    for (name in names) {
+        for (candidate in listOf(File(root, name), File(root, name.substringAfterLast('/')))) {
+            val path = candidate.canonicalPath
+            if (path.startsWith(rootPath) && candidate.isFile && candidate.length() > 0) {
+                return candidate
+            }
+        }
+    }
+    return null
+}
+
 /** One selectable audio track in the language dropdown. */
 private data class AudioTrackOption(
     val index: Int,
@@ -276,7 +307,11 @@ fun PlayerScreen(
     val transcodeMaxWidth = if (isTelevisionDevice) 1920 else 1280
     val streamUrl = remember(item.url, useTranscoded, initialResumeMs, transcodeMaxWidth) {
         if (!useTranscoded) {
-            item.url
+            // Offline-first on the phone: a downloaded torrent file in
+            // the local library folder plays directly from storage.
+            // Falls back to the server URL on TVs / missing files.
+            localLibraryFile(item.url, item.fileName)
+                ?.let { Uri.fromFile(it).toString() } ?: item.url
         } else {
             compatibleStreamUrl(item.url, initialResumeMs, transcodeMaxWidth)
         }
@@ -456,9 +491,13 @@ fun PlayerScreen(
                         sub.endsWith(".ass", true) || sub.endsWith(".ssa", true) -> MimeTypes.TEXT_SSA
                         else -> MimeTypes.APPLICATION_SUBRIP
                     }
+                    // Offline sidecar subtitles from the local library
+                    // folder when present; server URL otherwise.
+                    val subUri = localLibraryFile(sub, "")
+                        ?.let { Uri.fromFile(it) } ?: Uri.parse(sub)
                     mediaBuilder.setSubtitleConfigurations(
                         listOf(
-                            MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub))
+                            MediaItem.SubtitleConfiguration.Builder(subUri)
                                 .setMimeType(mime)
                                 .setLanguage("en")
                                 .setLabel("External")
