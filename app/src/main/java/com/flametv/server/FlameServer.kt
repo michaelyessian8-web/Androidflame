@@ -1,0 +1,80 @@
+package com.flametv.server
+
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+/**
+ * The ONE FlameTV server address, prewired into every build.
+ *
+ * Library sync, app updates (APK + version manifest), Play-now streaming,
+ * transcoding and the /download page all come from the same server: the
+ * phone's Termux server on port [PORT]. Only the host changes with the
+ * link in use:
+ *  - Wi-Fi Direct (no router): http://192.168.49.1:8000 (phone is group owner)
+ *  - Home LAN: http://192.168.254.211:8000 (the phone's usual LAN address)
+ *  - This device itself: http://127.0.0.1:8000
+ *
+ * Devices never need anything typed in: the direct link applies the direct
+ * address automatically, LAN sync probes [PREWIRED_BASES], and update
+ * checks try the same bases (IP-based, no DNS/internet needed).
+ *
+ * Legacy compatibility: builds before the unification saved/discovered
+ * the built-in embedded server at port 8100 (finished files only - no
+ * incomplete titles, no Play Now, no transcode). [normalize] rewrites any
+ * non-loopback :8100 URL to :8000 on the same host, so an old saved URL
+ * or mDNS discovery result self-heals to the full server instead of
+ * silently syncing a partial library. Loopback :8100 is left alone: it
+ * is this device's own embedded fallback/bootstrap server, never a
+ * cross-device target. (The embedded server keeps port 8100 internally
+ * because on the phone the Termux server already owns 8000; clients
+ * simply never point at 8100 on another device.)
+ */
+object FlameServer {
+
+    /** Canonical port for every cross-device FlameTV service. */
+    const val PORT = 8000
+
+    /** Phone's Wi-Fi Direct group-owner address (no router needed). */
+    const val DIRECT_HOST = "192.168.49.1"
+
+    /** Phone's usual home-LAN address. */
+    const val LAN_HOST = "192.168.254.211"
+
+    const val DIRECT_BASE = "http://$DIRECT_HOST:$PORT"
+    const val LAN_BASE = "http://$LAN_HOST:$PORT"
+    const val LOOPBACK_BASE = "http://127.0.0.1:$PORT"
+
+    /** Prewired server bases, tried in order whenever no saved server
+     *  answers (setup, update checks, downloads). Direct first: with no
+     *  router the direct link is the only path, and the probe fails fast
+     *  when it is down. */
+    val PREWIRED_BASES: List<String> = listOf(DIRECT_BASE, LAN_BASE, LOOPBACK_BASE)
+
+    /** http://<host>:8000 for a bare host/IP (IPv6 bracketed). */
+    fun baseForHost(host: String): String {
+        val h = host.trim().trim('[', ']')
+        val shown = if (h.contains(':')) "[$h]" else h
+        return "http://$shown:$PORT"
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.trim().trim('[', ']').lowercase()
+        return h == "localhost" || h == "::1" || h.startsWith("127.")
+    }
+
+    /**
+     * Canonical form of a server base URL: trimmed, no trailing slash, and
+     * a legacy cross-device :8100 port rewritten to :8000 (same host).
+     * Blank/invalid URLs are returned trimmed but otherwise unchanged so
+     * the existing validation/error paths still report them.
+     */
+    fun normalize(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return trimmed
+        val parsed = trimmed.toHttpUrlOrNull() ?: return trimmed.trimEnd('/')
+        return if (parsed.port == MediaServerService.PORT && !isLoopbackHost(parsed.host)) {
+            parsed.newBuilder().port(PORT).build().toString().trimEnd('/')
+        } else {
+            trimmed.trimEnd('/')
+        }
+    }
+}

@@ -20,13 +20,12 @@ import com.flametv.data.repository.PreferencesRepository
 import com.flametv.data.repository.ServerSettings
 import com.flametv.server.DirectLink
 import com.flametv.server.DirectState
+import com.flametv.server.FlameServer
 import com.flametv.server.MediaServerService
 import com.flametv.server.ServerAuth
 import com.flametv.server.ServiceDiscovery
 import com.flametv.update.ReleaseInfo
 import com.flametv.update.UpdateChecker
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -116,29 +115,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         // Keep the Discover "Requested" markers correct after a restart.
         refreshRequestQueue()
         // Direct link (Wi-Fi Direct): on a TV, the moment the direct group
-        // with the phone forms, point this install at the phone's built-in
-        // server over the p2p address and sync - no router needed. When
-        // the group drops, fall back to normal LAN auto-discovery.
+        // with the phone forms, point this install at the phone's server
+        // over the p2p address and sync - no router needed. When the
+        // group drops, fall back to normal LAN auto-discovery.
         viewModelScope.launch {
             DirectLink.state.collect { onDirectStateChanged(it) }
-        }
-        // Self-heal the :8100 fallback: if the direct link formed before
-        // the phone's Termux :8000 binder was ready, the TV settled for
-        // finished-files-only. Re-probe once a minute while a direct
-        // link is up on :8100 and upgrade to :8000 when it answers.
-        viewModelScope.launch {
-            while (isActive) {
-                delay(60_000)
-                val st = DirectLink.state.value
-                val applied = appliedDirectUrl ?: continue
-                if (!st.groupFormed || st.isGroupOwner) continue
-                if (!applied.endsWith(":${MediaServerService.PORT}")) continue
-                val owner = st.ownerAddress ?: continue
-                if (probeTermux(owner)) {
-                    appliedDirectUrl = null
-                    onDirectStateChanged(st)
-                }
-            }
         }
     }
 
@@ -150,15 +131,17 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun onDirectStateChanged(st: DirectState) {
         val owner = st.ownerAddress
         if (st.groupFormed && !st.isGroupOwner && !owner.isNullOrBlank()) {
-            // Prefer the phone's full Termux server over the direct link
-            // (:8000 - carries incomplete titles via /library/torrents and
-            // Play-now streaming) and fall back to its built-in app server
-            // (:8100 - finished files only) when Termux is not serving the
-            // p2p address. Without this preference the TV library shows
-            // only the ~10 completed files.
-            val termuxUrl = "http://$owner:8000"
-            val url = if (probeTermux(owner)) termuxUrl
-                else "http://$owner:${MediaServerService.PORT}"
+            // ONE server for everything: the phone's Termux server on
+            // port 8000 serves the library (+ incomplete titles via
+            // /library/torrents), app updates (APK + version manifest)
+            // and Play-now streaming - on the LAN address and on the
+            // direct address alike (192.168.49.1:8000 here). Always use
+            // it over direct; never settle for the built-in :8100 server
+            // (finished files only). The phone's flametv-media-p2p
+            // binder serves 49.1:8000 whenever the group is up, and the
+            // every-minute auto-sync retries the saved :8000 URL until
+            // it answers.
+            val url = FlameServer.baseForHost(owner)
             if (appliedDirectUrl == url) return
             appliedDirectUrl = url
             val direct = preferences.settings.first().copy(serverUrl = url)
@@ -176,30 +159,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 autoSetupAndSync()
             }
         }
-    }
-
-    /** True when the phone's Termux server answers on the direct address.
-     *  Retried briefly: its p2p binder starts a few seconds after the
-     *  group forms, roughly in step with this TV connecting. */
-    private suspend fun probeTermux(owner: String): Boolean {
-        repeat(3) {
-            val ok = withContext(Dispatchers.IO) { probeOk("http://$owner:8000/healthz") }
-            if (ok) return true
-            delay(1_000)
-        }
-        return false
-    }
-
-    private fun probeOk(url: String): Boolean = try {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 1_500
-        conn.readTimeout = 1_500
-        conn.instanceFollowRedirects = false
-        val ok = conn.responseCode in 200..299
-        conn.disconnect()
-        ok
-    } catch (e: Exception) {
-        false
     }
 
     /** Manual "Reconnect direct link" (Server Setup): phone re-broadcasts,
@@ -776,6 +735,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     lastDiscoveryAt = now
                     val found = ServiceDiscovery.discover(getApplication())
                     if (found != null) {
+                        // Canonical prewired port: discovery advertises the
+                        // host's embedded server (:8100); clients always use
+                        // the unified :8000 server on that same host.
+                        val found = found.copy(url = FlameServer.normalize(found.url))
                         // Token from mDNS TXT when the host uses one; when
                         // it doesn't (explicit host password) keep whatever
                         // credentials the user saved - they may need to add
@@ -796,20 +759,18 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         if (ok) return@launch
                     }
                 }
-                // Direct fallbacks (no mDNS needed): the Termux server on the
-                // phone at :8000 - reachable at the saved host and over the
-                // SiFi / Wi-Fi Direct link as 192.168.49.1.
+                // Direct fallbacks (no mDNS needed): the prewired unified
+                // server bases - direct link (192.168.49.1:8000), the
+                // phone's home-LAN address (192.168.254.211:8000) - plus
+                // the saved host on the canonical port. Nothing to type.
                 val savedHost = runCatching { java.net.URI(saved.serverUrl).host }.getOrNull()
                 val probes = buildList {
-                    add("http://192.168.49.1:8000")
-                    // Household host fallback: the Termux server on the phone
-                    // at its usual LAN address. Keeps the TV library populated
-                    // even when its saved server URL/IP has gone stale.
-                    add("http://192.168.254.211:8000")
+                    add(FlameServer.DIRECT_BASE)
+                    add(FlameServer.LAN_BASE)
                     if (!savedHost.isNullOrBlank() &&
                         savedHost != "127.0.0.1" && savedHost != "localhost"
                     ) {
-                        add("http://$savedHost:8000")
+                        add(FlameServer.baseForHost(savedHost))
                     }
                 }.distinct().filter { it.trimEnd('/') != saved.serverUrl.trimEnd('/') }
                 for (probe in probes) {
@@ -822,7 +783,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 val ownUrl = "http://127.0.0.1:${MediaServerService.PORT}"
-                if (saved.serverUrl.isBlank() || saved.serverUrl == ownUrl) {
+                if (saved.serverUrl.isBlank() || savedHost.isNullOrBlank() ||
+                    savedHost == "127.0.0.1" || savedHost == "localhost"
+                ) {
                     // No other server answered (or we saved our own
                     // loopback but its token rotated): use this device's
                     // built-in server with its CURRENT credentials.
@@ -873,7 +836,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     .getOrDefault("")
                 val lanBases = buildList {
                     if (savedUrl.isNotBlank()) add(savedUrl)
-                    add("http://127.0.0.1:8000")
+                    // Prewired bases: updates work over LAN or direct link
+                    // even with a blank/stale saved URL - no DNS needed.
+                    addAll(FlameServer.PREWIRED_BASES)
                 }.distinct()
                 var info = UpdateChecker.fetchLanRelease(lanBases)
                 if (info == null || !UpdateChecker.isNewer(info.tagName, current)) {
@@ -921,7 +886,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     .getOrDefault("")
                 val lanBases = buildList {
                     if (savedUrl.isNotBlank()) add(savedUrl)
-                    add("http://127.0.0.1:8000")
+                    // Prewired bases: updates work over LAN or direct link
+                    // even with a blank/stale saved URL - no DNS needed.
+                    addAll(FlameServer.PREWIRED_BASES)
                 }.distinct()
                 val apk = UpdateChecker.downloadApk(app, release, lanBases) { p ->
                     _updateProgress.value = p

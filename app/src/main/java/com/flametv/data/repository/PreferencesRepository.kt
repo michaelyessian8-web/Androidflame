@@ -2,6 +2,7 @@ package com.flametv.data.repository
 
 import android.content.Context
 import com.flametv.BuildConfig
+import com.flametv.server.FlameServer
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -36,7 +37,11 @@ class PreferencesRepository(context: Context) {
 
     val settings: Flow<ServerSettings> = store.data.map { p ->
         ServerSettings(
-            serverUrl = p[SERVER_URL] ?: "",
+            // Canonical prewired server: a legacy saved :8100 URL (another
+            // device's finished-files-only embedded server) is rewritten
+            // to the unified :8000 server on the same host, so every
+            // reader (sync, Play Now, updates, UI) sees the full server.
+            serverUrl = FlameServer.normalize(p[SERVER_URL] ?: ""),
             username = p[USERNAME] ?: "",
             password = p[PASSWORD] ?: "",
             // Fall back to the key baked in at build time (repo secret) so
@@ -70,7 +75,7 @@ class PreferencesRepository(context: Context) {
      */
     suspend fun save(settings: ServerSettings, mirrorForHosting: Boolean = true) {
         store.edit { p ->
-            p[SERVER_URL] = settings.serverUrl.trim()
+            p[SERVER_URL] = FlameServer.normalize(settings.serverUrl)
             p[USERNAME] = settings.username.trim()
             p[PASSWORD] = settings.password
             p[TMDB_KEY] = settings.tmdbApiKey.trim()

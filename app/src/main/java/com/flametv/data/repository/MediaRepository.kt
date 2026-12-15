@@ -12,6 +12,7 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import com.flametv.data.parser.TorrentFilenameParser
+import com.flametv.server.FlameServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -59,6 +60,11 @@ class MediaRepository(private val dao: MediaItemDao) {
         tmdbApiKey: String,
         onProgress: (String) -> Unit = {}
     ): Int = withContext(Dispatchers.IO) {
+        // One prewired server everywhere: a cross-device :8100 URL (old
+        // saved/discovered embedded server) is canonicalized to the
+        // unified :8000 server on the same host before crawling, so the
+        // library always includes incomplete titles + Play-now support.
+        val serverUrl = FlameServer.normalize(serverUrl)
         require(serverUrl.isNotBlank()) { "Enter your server URL first (e.g. http://192.168.1.20:8000)" }
         val parsedUrl = serverUrl.trim().toHttpUrlOrNull()
         require(parsedUrl != null) { "Invalid server URL: $serverUrl" }

@@ -46,6 +46,7 @@ import com.flametv.automation.DeviceRole
 import com.flametv.automation.DownloadRequests
 import com.flametv.data.repository.ServerSettings
 import com.flametv.server.DirectLink
+import com.flametv.server.FlameServer
 import com.flametv.server.MediaServerService
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.isCompactWidth
@@ -109,11 +110,13 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             password = saved.password
             tmdbKey = saved.tmdbApiKey
             loaded = true
-            // A previously saved non-auto URL means the user configured a
-            // custom server before - keep Advanced open for them.
+            // A previously saved non-prewired URL means the user configured a
+            // custom server before - keep Advanced open for them. The
+            // prewired canonical server (:8000, loopback or LAN/direct host)
+            // is the automatic setup, so it never forces Advanced open.
             if (saved.serverUrl.isNotBlank() &&
                 !saved.serverUrl.contains("127.0.0.1") &&
-                !saved.serverUrl.contains(":8100")
+                !saved.serverUrl.contains(":${FlameServer.PORT}")
             ) {
                 showAdvanced = true
             }
@@ -187,14 +190,18 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
             color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold
         )
         Text(
-            "When running, this device serves /storage/emulated/0/FlameTV on " +
-                "port 8100 and TVs find it automatically. It starts by itself " +
-                "when the app opens and after reboot - start/stop it here anytime.",
+            "One prewired server serves everything (library incl. in-progress " +
+                "titles, app updates, instant streaming) on port ${FlameServer.PORT} - " +
+                "on your home Wi-Fi and over the direct link alike. The built-in " +
+                "server below (port ${MediaServerService.PORT}) is only this device's " +
+                "own fallback/bootstrap; other devices never need it typed in. It " +
+                "starts by itself when the app opens and after reboot - start/stop " +
+                "it here anytime.",
             color = TextSecondary, fontSize = 14.sp, lineHeight = 20.sp
         )
         Text(
             "Security: the server is reachable only on your home Wi-Fi/LAN " +
-                "(never the internet - do not port-forward port 8100). It is " +
+                "(never the internet - do not port-forward port ${FlameServer.PORT}). It is " +
                 "password-protected: other FlameTV installs get a token " +
                 "automatically via Wi-Fi discovery. For stronger protection, " +
                 "set a Username/Password under Advanced below - that password " +
@@ -205,16 +212,17 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
         val downloadIp = remember {
             val addrs = MediaServerService.pickBindAddresses()
                 .filter { !it.isLoopbackAddress }
-            // Prefer the home Wi-Fi address for display; during a SiFi
-            // (Wi-Fi Direct) session use http://192.168.49.1:8100/download.
+            // Prefer the home Wi-Fi address for display; during a direct
+            // (Wi-Fi Direct) session use http://192.168.49.1:8000/download.
             (addrs.firstOrNull { !it.hostAddress.startsWith("192.168.49.") }
                 ?: addrs.firstOrNull())?.hostAddress ?: "127.0.0.1"
         }
         Text(
-            "Put FlameTV on a TV: open http://$downloadIp:8100/download in the " +
+            "Put FlameTV on a TV: open http://$downloadIp:${FlameServer.PORT}/download in the " +
                 "TV's browser (or the Downloader app), tap Download FlameTV.apk, " +
                 "then Install. No password needed for the APK itself. During a " +
-                "SiFi session, http://192.168.49.1:8100/download works too.",
+                "direct session, ${FlameServer.DIRECT_BASE}/download works too - " +
+                "same server, same port, as the library and updates.",
             color = TextSecondary, fontSize = 13.sp, lineHeight = 19.sp
         )
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -247,7 +255,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
                 !hasDirectPerm -> "permission needed (one-time button below)"
                 direct.isGroupOwner ->
                     "broadcasting ${DirectLink.GROUP_NAME} (password ${DirectLink.GROUP_PASSPHRASE}) " +
-                        "at http://${direct.ownerAddress ?: "192.168.49.1"}:8100 - the TV can connect"
+                        "at ${FlameServer.baseForHost(direct.ownerAddress ?: FlameServer.DIRECT_HOST)} - the TV can connect"
                 direct.groupFormed ->
                     "connected to ${direct.ownerAddress ?: "phone"} - library syncs over this link"
                 direct.broadcasting -> "broadcast starting…"
@@ -259,7 +267,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
         Text(
             "Fully automatic: on the phone, the direct broadcast starts with " +
                 "the built-in server; on the TV, FlameTV searches by itself, joins " +
-                "the phone, points at http://192.168.49.1:8100 and syncs - and " +
+                "the phone, points at ${FlameServer.DIRECT_BASE} and syncs - and " +
                 "reconnects by itself if the link drops. No router, no internet " +
                 "and no repeater app needed; this link never touches your home " +
                 "network or the internet. If it ever fails to come up, use " +
@@ -441,7 +449,7 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
 
         // Artwork (optional) -------------------------------------------------
         ServerField(
-            label = "TMDB API Key (optional, free at themoviedb.org/settings/api)",
+            label = "TMDB API Key (prefilled from the build - override only if yours differs)",
             value = tmdbKey,
             onChange = {
                 tmdbKey = it
@@ -502,8 +510,9 @@ fun ServerSetupScreen(viewModel: LibraryViewModel) {
 
         Text(
             "How it stays automatic:\n" +
-                "• The built-in server advertises \"FlameTV\" on your Wi-Fi; every " +
-                "FlameTV install discovers it on launch and remembers it permanently.\n" +
+                "• Every FlameTV install is prewired to the one server " +
+                "(${FlameServer.LAN_BASE} on Wi-Fi, ${FlameServer.DIRECT_BASE} over the direct link) " +
+                "and discovers/re-syncs it on launch automatically.\n" +
                 "• On the hosting phone, the auto-sync watcher (Termux) moves each " +
                 "finished torrent download into /storage/emulated/0/FlameTV and " +
                 "removes duplicates from Download.\n" +

@@ -18,9 +18,10 @@ data class DiscoveredServer(
  * Finds a FlameTV media server on the local Wi-Fi via mDNS (_flametv._tcp.),
  * as advertised by MediaServerService running on another device (e.g. the
  * phone hosting the library). Blocks up to [timeoutMs]; call from a
- * background dispatcher. Returns the server (URL like http://192.168.1.20:8100
- * and, when the host uses its auto-token, the credentials to stream from
- * it) or null when nothing answered in time.
+ * background dispatcher. Returns the server (URL like http://192.168.1.20:8000
+ * - the host from the mDNS record, rewritten to the canonical prewired port
+ * (see FlameServer) - and, when the host uses its auto-token, the credentials
+ * to stream from it) or null when nothing answered in time.
  */
 object ServiceDiscovery {
 
@@ -50,7 +51,10 @@ object ServiceDiscovery {
                             .orEmpty()
                         resultRef.set(
                             DiscoveredServer(
-                                url = "http://$h:${serviceInfo.port}",
+                                // Canonical prewired port (FlameServer:8000)
+                                // on the discovered host - never the :8100
+                                // embedded fallback another device advertises.
+                                url = FlameServer.normalize("http://$h:${serviceInfo.port}"),
                                 username = if (token.isNotBlank()) ServerAuth.TOKEN_USER else "",
                                 password = token
                             )

@@ -42,9 +42,10 @@ data class DirectState(
  * Wi-Fi Direct link between the phone (broadcast / group owner) and a TV
  * (receiver / client) - no router, no internet and no third-party
  * repeater app needed. The phone becomes group owner (typically
- * 192.168.49.1); when its group forms, the built-in media server rebinds
- * onto the p2p interface (MediaServerService.rebind) so the TV can sync
- * and stream from http://192.168.49.1:8100 like any other LAN link.
+ * 192.168.49.1); the TV then uses the phone's unified server (FlameServer)
+ * at http://192.168.49.1:8000 - the same IP:port for library, updates and
+ * streaming as on the home LAN - while the built-in server rebinds onto
+ * the p2p interface (MediaServerService.rebind) as a fallback.
  *
  * Automated by default (see [autoStart]): the phone starts broadcasting
  * whenever its built-in server runs, and a TV keeps searching and
@@ -231,7 +232,7 @@ object DirectLink {
         }
         val now = _state.value
         if (now.isGroupOwner) {
-            _state.update { it.copy(message = "Direct broadcast already ON at http://${now.ownerAddress ?: "192.168.49.1"}:8100.") }
+            _state.update { it.copy(message = "Direct broadcast already ON at ${FlameServer.baseForHost(now.ownerAddress ?: FlameServer.DIRECT_HOST)}.") }
             return
         }
         // Service start and app launch both call this; a second createGroup
@@ -472,7 +473,7 @@ object DirectLink {
             st.isGroupOwner -> {
                 MediaServerService.rebind(app)
                 _state.update {
-                    it.copy(message = "Direct broadcast ON at http://${st.ownerAddress ?: "192.168.49.1"}:8100 - the TV can connect now.")
+                    it.copy(message = "Direct broadcast ON at ${FlameServer.baseForHost(st.ownerAddress ?: FlameServer.DIRECT_HOST)} - the TV can connect now.")
                 }
                 refreshConnection()
             }

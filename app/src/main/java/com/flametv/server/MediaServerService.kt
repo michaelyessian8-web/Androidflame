@@ -24,6 +24,13 @@ import java.net.NetworkInterface
  * mDNS (_flametv._tcp.) so FlameTV on TVs/other devices discovers it with zero
  * setup. Only advertises when the folder actually contains videos, so a TV
  * running the same APK never advertises its own empty folder.
+ *
+ * Note on ports: cross-device clients always use the phone's unified Termux
+ * server on the canonical port (see FlameServer, :8000 - library incl.
+ * incomplete titles, updates, Play Now). This embedded server stays on
+ * :8100 because on the phone the Termux server already owns 8000; it is the
+ * same-device loopback fallback and the first-install /download bootstrap.
+ * Clients rewrite any cross-device :8100 URL to :8000 (FlameServer.normalize).
  */
 class MediaServerService : Service() {
 
