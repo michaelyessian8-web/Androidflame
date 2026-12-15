@@ -56,6 +56,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -362,6 +363,13 @@ fun PlayerScreen(
     // offset is baked into the transcode request instead of a seek.
     var useTranscoded by remember(item.id) { mutableStateOf(false) }
     var codecError by remember(item.id) { mutableStateOf(false) }
+    // One-shot audio-decoder probe: on a decoder error (often the forced
+    // English track is DTS/TrueHD this device cannot decode) retry once
+    // with audio disabled. If that reaches READY the video codec is fine
+    // and only audio is unsupported, so flip to the transcoded stream
+    // (AAC sound) automatically; if it fails too, the panel shows below.
+    var audioProbeDone by remember(item.id) { mutableStateOf(false) }
+    var audioProbePending by remember(item.id) { mutableStateOf(false) }
     // Tracks whether auto-skip opening credits has run for this playback
     // session so it only seeks once, not on every state change.
     var autoSkipDone by remember(item.id) { mutableStateOf(false) }
@@ -504,7 +512,13 @@ fun PlayerScreen(
             }
             .proxySelector(AppNet.proxySelector)
             .build()
-        val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
+        // Wrap OkHttp in DefaultDataSource: passing the OkHttp factory alone
+        // makes Media3 hand it EVERY scheme, so phone-local file:// playback
+        // (localLibraryFile) dies with an IO error. DefaultDataSource serves
+        // file/content locally and delegates http(s) to OkHttp (auth/proxy).
+        val dataSourceFactory = DefaultDataSource.Factory(
+            context, OkHttpDataSource.Factory(httpClient)
+        )
         ExoPlayer.Builder(context)
             // Fall back to a lower-priority (often software) decoder when
             // the primary MediaCodec fails init, instead of erroring out.
@@ -650,6 +664,16 @@ fun PlayerScreen(
                     playbackReachedReady = true
                     playbackError = ""
                     codecError = false
+                    // Silent-audio probe reached READY: video decodes fine,
+                    // only the audio codec is unsupported. Switch to the
+                    // transcoded stream (AAC) for sound instead of staying
+                    // muted. Guarded to the direct (non-transcoded) player.
+                    if (audioProbePending && !useTranscoded) {
+                        audioProbePending = false
+                        useTranscoded = true
+                        hint = "Sound format unsupported — re-encoding compatible audio…"
+                        return
+                    }
                     // Recovery seek: after an auto-retry or manual Retry we
                     // re-prepared from scratch; jump back to where playback
                     // died instead of restarting the title.
@@ -724,19 +748,46 @@ fun PlayerScreen(
                     }
                     return
                 }
+                // Audio-decoder probe (once): most "can't decode anything"
+                // failures that survive READY are an unsupported audio codec
+                // (DTS/TrueHD/EAC3 on the forced-English track) killing the
+                // whole player. Retry without audio; reaching READY flips to
+                // the transcoded stream in the listener above, failing again
+                // falls through to the panel. Video-codec failures land here
+                // too and simply fail the probe, then show the panel.
+                if (error.errorCode in 3001..3004 && !useTranscoded && !audioProbeDone) {
+                    audioProbeDone = true
+                    audioProbePending = true
+                    playbackError = ""
+                    hint = "Sound format unsupported by this device — retrying…"
+                    runCatching {
+                        player.trackSelectionParameters = TrackSelectionParameters
+                            .Builder(context)
+                            .setPreferredAudioLanguage("en")
+                            .setPreferredTextLanguage("en")
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                            .build()
+                        currentMediaItem?.let { player.setMediaItem(it) }
+                        player.prepare()
+                        player.playWhenReady = true
+                    }
+                    return
+                }
+                // Probe didn't reach READY: cancel any pending flip so a
+                // later manual Retry/original choice can't bounce the
+                // player back into the transcoded stream unexpectedly.
+                audioProbePending = false
                 // Retries exhausted (or not retryable): show a classified,
                 // actionable message instead of a raw exception string.
                 playbackError = friendlyPlayerError(error)
-                // Offer the compatible stream on any genuine decoder
-                // failure before playback started - including native
-                // H.264: some devices reject specific H.264 streams
-                // (odd dimensions, 5.1 AAC, profile quirks) even though
-                // H.264 generally decodes fine, and the error text already
-                // promises this button. This is MANUAL only - the
-                // auto-switch gate above (shouldAutoTranscode) still never
-                // forces H.264 into the no-seek transcode unasked.
-                codecError = !playbackReachedReady && !useTranscoded &&
-                    isCodecError(error)
+                // Offer the manual compatible stream on ANY decoder error,
+                // including after READY (e.g. an audio codec that only fails
+                // when its track is actually selected): the button is manual,
+                // so showing it can never force a transcode unasked, and
+                // hiding it after READY left users with a dead panel and no
+                // way forward.
+                codecError = !useTranscoded &&
+                    (error.errorCode in 3001..3004 || isCodecError(error))
             }
         }
         player.addListener(listener)
