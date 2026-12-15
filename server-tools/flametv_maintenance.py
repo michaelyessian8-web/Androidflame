@@ -194,6 +194,12 @@ def ensure_queue():
 
 
 def ensure_encode(procs):
+    # Wildwood re-encode cancelled: the 60s relaunch loop kept respawning
+    # ffmpeg at ~400% CPU and getting Termux killed, never progressing
+    # past part 3. Player 1.4.29 plays the original via on-demand
+    # transcode (audio probe + compatible stream), so no permanent
+    # re-encode is needed.
+    return
     try:
         with open(STATUS) as f:
             if f.read().startswith("DONE"):
