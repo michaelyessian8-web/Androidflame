@@ -124,7 +124,7 @@ fun InternetScreen(viewModel: LibraryViewModel) {
     val proxyHost = direct.ownerAddress?.takeIf { it.isNotBlank() } ?: FlameServer.DIRECT_HOST
     val proxying = direct.groupFormed && !direct.isGroupOwner
 
-    val onRefresh = {
+    val onRefresh: () -> Unit = {
         scope.launch {
             busy = true
             try {
@@ -134,7 +134,7 @@ fun InternetScreen(viewModel: LibraryViewModel) {
             }
         }
     }
-    val onTest = {
+    val onTest: () -> Unit = {
         scope.launch {
             busy = true
             testNote = "Testing internet (TMDB)…"
@@ -156,7 +156,7 @@ fun InternetScreen(viewModel: LibraryViewModel) {
             busy = false
         }
     }
-    val onClear = {
+    val onClear: () -> Unit = {
         scope.launch {
             busy = true
             try {
