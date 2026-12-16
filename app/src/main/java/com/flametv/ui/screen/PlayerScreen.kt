@@ -138,8 +138,11 @@ private fun isNativeH264(fileName: String, url: String, videoMime: String): Bool
  * would freeze/restart playback. Batman (x265/10bit) still auto-switches.
  *
  * Two extra guards:
- *  - If playback already reached READY, this device CAN decode the file;
- *    any later error is transient and must never restart it transcoded.
+ *  - If playback already reached READY (heuristic cases only), this
+ *    device CAN decode the file; any later error is transient and must
+ *    never restart it transcoded. An explicit hard-codec stream MIME
+ *    (incl. Dolby Vision) bypasses this: the decoder error itself is
+ *    conclusive proof, READY or not.
  *  - The real video MIME from the stream beats filename guessing:
  *    video/avc (H.264) never switches; hevc/av01/vp9 may. The filename
  *    heuristic is only a fallback before tracks are known.
@@ -151,11 +154,18 @@ private fun shouldAutoTranscode(
     videoMime: String = "",
     reachedReady: Boolean = false
 ): Boolean {
-    if (reachedReady) return false
+    // Explicit hard-codec stream MIME (HEVC/AV1/VP9/Dolby Vision): a
+    // decoder error here is conclusive - this device cannot decode the
+    // stream - even if STATE_READY was briefly reached (audio up, video
+    // decoder dying on frame one) or the MIME is "video/dolby-vision"
+    // (which previously vetoed the filename heuristic entirely, e.g.
+    // Street Fighter 2160p H.265 DV on the TV: hardMime missed DV, the
+    // non-blank-MIME veto fired, and auto-transcode never happened).
     val hardMime = videoMime == MimeTypes.VIDEO_H265 || videoMime == MimeTypes.VIDEO_AV1 ||
-        videoMime == MimeTypes.VIDEO_VP9
-    if (videoMime.isNotBlank() && !hardMime) return false
+        videoMime == MimeTypes.VIDEO_VP9 || videoMime.contains("dolby", ignoreCase = true)
     if (!hardMime) {
+        if (reachedReady) return false
+        if (videoMime.isNotBlank()) return false
         if (isNativeH264(fileName, url, videoMime)) return false
         val name = (fileName + " " + url).lowercase()
         val looksLikeHardCodec = name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
