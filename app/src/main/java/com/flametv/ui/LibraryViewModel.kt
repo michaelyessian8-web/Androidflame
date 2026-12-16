@@ -822,16 +822,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     /**
      * Checks GitHub Releases for a newer FlameTV than the installed version.
-     * Automatic calls are throttled to once per 15 minutes (per process).
-     * Mirror checks are one tiny local GET (no DNS/internet needed), and
-     * the shorter window means a release landing in the phone mirror
-     * reaches TVs within one app-open instead of up to 6 hours later;
-     * GitHub is only consulted when the mirror has nothing newer.
-     * Manual calls from Server Setup force a fresh check.
+     * Automatic calls are throttled to once per minute (per process).
+     * Mirror checks are one tiny local GET (no DNS/internet needed), so
+     * a release landing in the phone mirror reaches TVs within a
+     * minute of the next check instead of hours later; GitHub is only
+     * consulted when the mirror has nothing newer. Manual calls from
+     * Server Setup force a fresh check.
      */
     fun checkForUpdates(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && now - lastUpdateCheckAt < 15 * 60 * 1000L) return
+        if (!force && now - lastUpdateCheckAt < 60 * 1000L) return
         lastUpdateCheckAt = now
         viewModelScope.launch(Dispatchers.IO) {
             try {
