@@ -328,23 +328,13 @@ fun ServerSetupScreen(
             modifier = Modifier.height(50.dp)
                 .tvActivate { onOpenInternet() }
         ) { Text("Internet & proxy logs", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-        // Manual peer pick: only needed if automation found the wrong device
-        // (or none) - tapping one connects to it directly.
-        if (hasDirectPerm && !direct.groupFormed && direct.peers.isNotEmpty()) {
+        // Peer connection disabled - direct link forms automatically
+        if (direct.groupFormed) {
             Text(
-                "Nearby device(s) found - tap to connect:",
-                color = TextSecondary, fontSize = 14.sp
+                "Direct link active - TV connected to phone",
+                color = Color(0xFF8BC34A), fontSize = 14.sp, fontWeight = FontWeight.SemiBold
             )
-            direct.peers.take(4).forEach { peer ->
-                val label = runCatching { peer.deviceName?.takeIf { it.isNotBlank() } }.getOrNull()
-                    ?: peer.deviceAddress
-                Button(
-                    onClick = { viewModel.connectDirectPeer(peer) },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
-                    modifier = Modifier.height(50.dp)
-                        .tvActivate { viewModel.connectDirectPeer(peer) }
-                ) { Text("Connect to $label", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-            }
+        }
         }
 
         if (hasFileAccess) {
