@@ -86,6 +86,11 @@ object DirectLink {
     @Volatile private var broadcastStarting = false
     @Volatile private var lastConnectAttemptAt = 0L
     private var discoveryJob: Job? = null
+
+    /** Phone-side supervision (see [superviseHost]): while true, the
+     *  host loop keeps the broadcast group alive. */
+    @Volatile private var autoHost = false
+    private var hostJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private fun lastPeerAddress(): String? = try {
@@ -291,6 +296,7 @@ object DirectLink {
     /** Phone: tear the group down. */
     fun stopBroadcast(context: Context) {
         ensureInit(context)
+        autoHost = false
         val m = manager
         val ch = channel
         if (m == null || ch == null) return
@@ -439,6 +445,66 @@ object DirectLink {
     }
 
     /**
+     * Phone-side supervision, paired with the TV receiver loop: while
+     * the built-in server hosts, keep the broadcast group alive. Groups
+     * vanish on their own (firmware idle removal, Wi-Fi toggles, a
+     * createGroup that never lands) and nothing used to recreate them
+     * until the app was reopened - so a TV searching for a dead group
+     * could never reconnect. Polls every 20s; a group stuck in
+     * "broadcasting but never formed" for over 45s is torn down and
+     * recreated.
+     */
+    fun superviseHost(context: Context) {
+        ensureInit(context)
+        if (!hasPermission(context)) return
+        autoHost = true
+        startHostLoop(context.applicationContext)
+    }
+
+    @Synchronized
+    private fun startHostLoop(app: Context) {
+        if (hostJob?.isActive == true) return
+        hostJob = scope.launch {
+            var stuckSince = 0L
+            while (isActive && autoHost) {
+                val st = _state.value
+                when {
+                    st.isGroupOwner -> stuckSince = 0L
+                    broadcastStarting || !hasPermission(app) -> Unit
+                    st.broadcasting -> {
+                        val now = System.currentTimeMillis()
+                        if (stuckSince == 0L) stuckSince = now
+                        if (now - stuckSince > 45_000L) {
+                            stuckSince = 0L
+                            recreateBroadcast(app)
+                        }
+                    }
+                    else -> {
+                        stuckSince = 0L
+                        startBroadcast(app)
+                    }
+                }
+                delay(20_000)
+            }
+        }
+    }
+
+    /** Tear down a half-formed group and broadcast again (either
+     *  outcome of removeGroup proceeds to a fresh createGroup). */
+    private fun recreateBroadcast(app: Context) {
+        val m = manager
+        val ch = channel
+        if (m != null && ch != null) {
+            m.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { startBroadcast(app) }
+                override fun onFailure(reason: Int) { startBroadcast(app) }
+            })
+        } else {
+            startBroadcast(app)
+        }
+    }
+
+    /**
      * Automatic setup, called when the app opens:
      *  - TV (receiver): keep searching for the phone and auto-connect.
      *  - Phone (host): start the direct broadcast (only while its built-in
@@ -456,8 +522,10 @@ object DirectLink {
         }
         if (DeviceRole.isTelevision(context)) {
             enableAutoReceiver(context)
-        } else if (hostEnabled && !_state.value.isGroupOwner) {
-            startBroadcast(context)
+        } else if (hostEnabled) {
+            superviseHost(context)
+        } else {
+            autoHost = false
         }
     }
 

@@ -77,7 +77,7 @@ class MediaServerService : Service() {
             DirectLink.hasPermission(applicationContext)
         ) {
             try {
-                DirectLink.startBroadcast(applicationContext)
+                DirectLink.superviseHost(applicationContext)
             } catch (e: Exception) {
                 // no permission / no Wi-Fi Direct: LAN serving still works
             }
