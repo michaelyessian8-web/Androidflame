@@ -475,7 +475,15 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self._range_remaining = end - start + 1
             f.seek(start)
         self.send_response(206 if partial else 200)
-        self.send_header("Content-Type", self.guess_type(path))
+        self.send_header(
+            "Content-Type",
+            "application/vnd.android.package-archive"
+            if self._is_apk_path() else self.guess_type(path))
+        if self._is_apk_path():
+            # Force a download (not an inline view) so TV browsers save
+            # the installer instead of choking on / trying to play it.
+            self.send_header(
+                "Content-Disposition", 'attachment; filename="FlameTV.apk"')
         self.send_header("Accept-Ranges", "bytes")
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -537,28 +545,61 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
 
     # -- verbs: GET/HEAD only ---------------------------------------------------
     def _download_page(self, with_body=True):
-        html = (
+        # First-install bootstrap for a device that has NO FlameTV yet:
+        # it joins the Wi-Fi Direct group (SSID DIRECT-FlameTV, password
+        # flametv-direct - shown on the phone's Server Setup screen) or
+        # the home LAN, opens this page in any browser, and downloads
+        # /FlameTV.apk - deliberately auth-exempt (see _is_apk_path).
+        # No pre-existing app or typed server credentials needed; after
+        # install the app finds the library by itself (prewired
+        # auto-discovery over this same link).
+        info = None
+        try:
+            info = _mirrored_apk_info(getattr(self, "directory", None))
+        except Exception:
+            info = None
+        ver = ""
+        if info:
+            ver = ("<p>Version %s (%s MB) - the latest release, served "
+                   "directly by the phone.</p>"
+                   % (info.get("versionName", "?"),
+                      "%.1f" % (info.get("size", 0) / 1048576.0)))
+        host = self.headers.get("Host", "192.168.49.1:8000")
+        # NB: named "page", not "html" - the local would shadow the html
+        # module used by html.escape(host) below (UnboundLocalError).
+        page = (
             "<!DOCTYPE html><html><head><title>FlameTV for your TV</title>"
             '<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
             "<style>body{background:#111;color:#fff;font-family:sans-serif;text-align:center;padding:32px 16px}"
-            "h1{font-size:28px}a.btn{display:inline-block;background:#E50914;color:#fff;font-size:22px;"
-            "padding:16px 28px;border-radius:10px;text-decoration:none;margin:18px 0}"
-            "p{font-size:17px;line-height:1.5;color:#ccc}</style></head><body>"
-            "<h1>FlameTV</h1><p>Install the FlameTV app on this TV:</p>"
+            "h1{font-size:32px}a.btn{display:inline-block;background:#E50914;color:#fff;font-size:24px;"
+            "padding:18px 32px;border-radius:10px;text-decoration:none;margin:18px 0}"
+            "p{font-size:17px;line-height:1.5;color:#ccc}"
+            ".url{font-family:monospace;color:#8ab4f8}</style></head><body>"
+            "<h1>Install FlameTV</h1>"
+            "<p>No app needed first - this page IS the installer, served by "
+            "the phone over your direct link.</p>"
+            + ver +
             '<p><a class="btn" href="/FlameTV.apk">Download FlameTV.apk</a></p>'
-            "<p>1. Tap Download above and wait for the file.<br>"
-            "2. Open the downloaded file (Downloads folder) and tap <b>Install</b>.<br>"
-            "3. If asked, allow installs from this browser in Settings.<br>"
-            "4. Open FlameTV - it finds this library automatically. No setup, no typing.</p>"
-            "<p>After this one install, future versions download automatically "
-            "from GitHub Releases inside the app.</p></body></html>"
+            "<p><b>How to install on this device:</b><br>"
+            "1. Join Wi-Fi Direct network <b>DIRECT-FlameTV</b> "
+            "(password <b>flametv-direct</b>) - or stay on home Wi-Fi.<br>"
+            "2. Tap Download above and wait for the file.<br>"
+            "3. Open the downloaded file (Downloads folder) and tap <b>Install</b>.<br>"
+            "4. If asked, allow installs from this browser in Settings<br>"
+            "&nbsp;&nbsp;&nbsp;(Android: Settings &gt; Apps &gt; Special app access<br>"
+            "&nbsp;&nbsp;&nbsp;&gt; Install unknown apps &gt; your browser &gt; Allow).<br>"
+            "5. Open FlameTV - it finds this library automatically. No setup, no typing.</p>"
+            "<p>Direct download address (type it in any browser):<br>"
+            '<span class="url">http://' + html.escape(host) + '/FlameTV.apk</span></p>'
+            "<p>After this one install, future versions update automatically "
+            "over the same direct link.</p></body></html>"
         ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(html)))
+        self.send_header("Content-Length", str(len(page)))
         self.end_headers()
         if with_body:
-            self.wfile.write(html)
+            self.wfile.write(page)
 
     # -- Liveness probe -----------------------------------------------------
     def _health(self):
@@ -1307,7 +1348,7 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
             self._health()
             return
-        if self.path.split("?", 1)[0].rstrip("/") == "/download":
+        if self.path.split("?", 1)[0].rstrip("/") in ("/download", "/install"):
             self._download_page(True)
             return
         if self.path.split("?", 1)[0].rstrip("/") == "/flametv-version.json":
@@ -1357,7 +1398,7 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
             self._health()
             return
-        if self.path.split("?", 1)[0].rstrip("/") == "/download":
+        if self.path.split("?", 1)[0].rstrip("/") in ("/download", "/install"):
             self._download_page(False)
             return
         if self.path.split("?", 1)[0].startswith("/stream/"):
@@ -1368,7 +1409,12 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         if self._require_auth():
-            super().do_HEAD()
+            # APK: same send_head as GET so HEAD probes see the real
+            # package MIME/disposition too (stdlib guesses octet-stream).
+            if self._is_apk_path():
+                self.send_head()
+            else:
+                super().do_HEAD()
 
     def list_directory(self, path):
         # Same relative-href listing as stdlib, but dot entries (the private
@@ -1390,6 +1436,14 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             "a{color:#8ab4f8}</style></head><body>",
             f"<h2>Directory listing for {display}</h2><hr><ul>",
         ]
+        if display == "/":
+            # First-install bootstrap: a browser on a device WITHOUT
+            # FlameTV lands here after typing the server address. The
+            # sync crawler treats /download as a pseudo-directory and
+            # ignores its single .apk link - one harmless extra fetch.
+            rows.append(
+                '<li><a href="/download"><b>New device? Install '
+                "FlameTV.apk here</b></a></li>")
         for name in names:
             is_dir = os.path.isdir(os.path.join(path, name))
             href = urllib.parse.quote(name) + ("/" if is_dir else "")
