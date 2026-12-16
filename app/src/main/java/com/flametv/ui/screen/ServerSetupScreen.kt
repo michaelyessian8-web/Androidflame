@@ -335,7 +335,6 @@ fun ServerSetupScreen(
                 color = Color(0xFF8BC34A), fontSize = 14.sp, fontWeight = FontWeight.SemiBold
             )
         }
-        }
 
         if (hasFileAccess) {
             Text(
