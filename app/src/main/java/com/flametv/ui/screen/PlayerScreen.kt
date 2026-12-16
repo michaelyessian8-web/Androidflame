@@ -193,28 +193,32 @@ private fun shouldAutoTranscode(
 }
 
 /**
- * True when the video track is one this class of device almost never
- * decodes natively, so switching to the server transcode up front (at
- * track discovery, before any decoder error) beats fail-then-retry:
- * Dolby Vision (no MediaCodec DV decode on TV boxes), AV1/VP9 (rarely
- * HW-decoded), HEVC Main10 (codec-string profile 2, e.g.
- * "hev1.2.4.L150.B0" - the 10-bit profile cheap decoders reject), and
- * HEVC above 1080p (2160p decode stalls/fails on TV SoCs). Plain HEVC
- * 1080p Main is NOT forced - capable decoders play it natively and
- * shouldAutoTranscode remains the safety net if one can't.
+ * True when the video should ALWAYS go through the server transcode
+ * up front (at track discovery, before any decoder error): every
+ * non-H.264 codec. H.264 (video/avc) is the one format every phone/TV
+ * decodes natively and is never forced. Everything else - HEVC (incl.
+ * Dolby Vision / Main10, whose MKV track MIME and missing codec
+ * string often hide the profile from onTracksChanged), AV1, VP9, or a
+ * blank MIME with a hard-codec filename - converts to H.264/AAC on
+ * the phone, which plays correctly everywhere this setup reaches.
+ * Devices that could decode HEVC natively trade a little quality/CPU
+ * for certainty; that is the requested behaviour for this setup. The
+ * error gate (shouldAutoTranscode) remains as the safety net for
+ * anything missed here (blank MIME + plain filename, audio failures).
  */
-private fun shouldProactivelyTranscode(format: Format): Boolean {
+private fun shouldProactivelyTranscode(format: Format, fileName: String, url: String): Boolean {
     val mime = format.sampleMimeType.orEmpty()
-    if (mime.contains("dolby", ignoreCase = true)) return true
-    if (mime == MimeTypes.VIDEO_AV1 || mime == MimeTypes.VIDEO_VP9) return true
-    if (mime != MimeTypes.VIDEO_H265) return false
-    if (format.width > 1920 || format.height > 1080) return true
-    // HEVC Main10 via codec-string profile token: hev1.PP.LL....
-    // PP's low 5 bits are profile_idc (2 = Main10).
-    val codecs = format.codecs.orEmpty()
-    val pp = codecs.substringAfter("hev1.", "").substringBefore(".").toIntOrNull()
-        ?: codecs.substringAfter("hvc1.", "").substringBefore(".").toIntOrNull()
-    return pp != null && (pp and 0x1F) == 2
+    if (mime == MimeTypes.VIDEO_H264) return false
+    if (mime.isNotBlank()) return true
+    // MIME unknown yet (rare): filename heuristic, mirrors the gate.
+    val name = (fileName + " " + url).lowercase()
+    if (name.contains("x264") || name.contains("h264") || name.contains("avc1")) return false
+    return name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
+        name.contains("10bit") || name.contains("10-bit") || name.contains("hi10") ||
+        name.contains("av01") || name.contains(" av1") || name.contains(".av1") ||
+        name.contains("vp9") || name.contains("vp09") || name.contains("hdr10") ||
+        name.contains("main10") || name.contains("dovi") || name.contains("dolby vision") ||
+        name.contains("2160p")
 }
 
 /**
@@ -668,7 +672,7 @@ fun PlayerScreen(
                         // once per item (sourceVideoMime guard), so a
                         // manual "play original" choice is never undone.
                         if (!useTranscoded && !audioProbePending && !playbackReachedReady &&
-                            shouldProactivelyTranscode(vfmt)
+                            shouldProactivelyTranscode(vfmt, item.fileName, item.url)
                         ) {
                             useTranscoded = true
                             hint = "Re-encoding a compatible stream…"
