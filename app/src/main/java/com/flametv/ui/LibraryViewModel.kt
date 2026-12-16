@@ -1,6 +1,7 @@
 package com.flametv.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.wifi.p2p.WifiP2pDevice
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -955,6 +956,42 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     suspend fun getById(id: Int): MediaItemEntity? = repository.getById(id)
+
+    /** Phone: broadcast a force-update signal over the Wi-Fi Direct link
+     *  so the TV immediately checks for app updates (instead of waiting up
+     *  to a minute for its scheduled check). Requires being the group owner. */
+    fun forceUpdateTv() {
+        DirectLink.forceUpdate(getApplication())
+    }
+
+    /** TV: once the direct link is formed, start a UDP listener that
+     *  forces an update check whenever the phone broadcasts. */
+    private var udpUpdateListenerThread: Thread? = null
+    private fun startForceUpdateListener(app: Context) {
+        // Idempotent: only one listener at a time
+        udpUpdateListenerThread?.interrupt()
+        udpUpdateListenerThread = null
+        udpUpdateListenerThread = Thread {
+            val socket = DatagramSocket(DirectLink.UDP_PORT)
+            val buffer = ByteArray(1024)
+            while (!Thread.currentThread().isInterrupted) {
+                try {
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    socket.receive(packet)
+                    val payload = String(packet.data, 0, packet.length, StandardCharsets.UTF_8).trim()
+                    if (payload == DirectLink.UPDATE_CHECK_MSG) {
+                        viewModelScope.launch(Dispatchers.Main) {
+                            checkForUpdates(force = true)
+                        }
+                    }
+                } catch (e: Exception) {
+                    break // socket closed
+                }
+            }
+        }
+        udpUpdateListenerThread?.isDaemon = true
+        udpUpdateListenerThread?.start()
+    }
 }
 
 /** Episodes of one show, numerically sorted - the grouping used by TV-detail + Next Episode. */
