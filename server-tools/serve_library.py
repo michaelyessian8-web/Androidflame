@@ -1253,9 +1253,21 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             if k.lower() not in ("proxy-authorization", "proxy-connection",
                                  "connection", "host", "content-length")
         }
+        host, port = parts.hostname, parts.port or 80
+        # Library traffic that arrives proxied (a TV system proxy sends
+        # even :8000 requests here as absolute URIs) must stay local:
+        # dialling 172.29.x.x/192.168.49.1 via the default route hairpins
+        # into the VPN/WAN whenever that address is not assigned to a
+        # phone interface right now, so playback died with the internet.
+        # This phone's own :8000 addresses are served identically by the
+        # loopback instance - fetch from 127.0.0.1 instead, no WAN path.
+        if port == self.server.server_address[1] and (
+                host == self.server.server_address[0]
+                or host.startswith("172.29.")
+                or host in ("192.168.49.1", "192.168.254.211", "127.0.0.1")):
+            host = "127.0.0.1"
         try:
-            conn = http.client.HTTPConnection(
-                parts.hostname, parts.port or 80, timeout=30)
+            conn = http.client.HTTPConnection(host, port, timeout=30)
             conn.request(self.command, path, body=body, headers=headers)
             resp = conn.getresponse()
         except OSError as e:
