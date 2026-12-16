@@ -38,6 +38,7 @@ import time
 HOME = "/data/data/com.termux/files/home"
 SH = "/data/data/com.termux/files/usr/bin/sh"
 RUNSVDIR = "/data/data/com.termux/files/usr/bin/runsvdir"
+RUNSV = "/data/data/com.termux/files/usr/bin/runsv"
 SVC_DIR = "/data/data/com.termux/files/usr/var/service"
 MAINT_LOG = os.path.join(HOME, "flametv-maintenance.log")
 PROXY_LOG = os.path.join(HOME, "direct_proxy.log")
@@ -128,12 +129,40 @@ def ensure_supervision(procs):
     missing = [s for s in EXPECTED_RUNSV if s not in supervised]
     if not missing:
         return  # all runsvs alive; janitor absence is harmless
+    if any(cm == "runsv" for _, cm in live):
+        # Survivors exist: a fresh runsvdir would spawn lock-failed
+        # duplicate runsvs for every supervised service (duplicate
+        # supervisor trees blew Android's phantom-process limit and
+        # kept killing Termux). Spawn only the missing supervisors.
+        for s in missing:
+            try:
+                fresh = [(c, cm) for _, _, c, cm, st in proc_table()
+                         if st != "Z"]
+                if any("runsvdir" in c or cm == "runsvdir" for c, cm in fresh):
+                    return  # janitor appeared meanwhile; it respawns all
+                if any(cm == "runsv" and s in c.split() for c, cm in fresh):
+                    continue  # supervisor appeared meanwhile
+                subprocess.Popen(
+                    [RUNSV, os.path.join(SVC_DIR, s)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True)
+                log(f"missing runsv {s} - spawned individual runsv "
+                    "(runsvdir NOT relaunched)")
+            except OSError as e:
+                log(f"individual runsv {s} spawn FAILED: {e}")
+        return
+    # No runsv alive at all: relaunch the janitor exactly once, after a
+    # fresh re-check so a concurrently started runsvdir (e.g. session
+    # startup) is never duplicated.
+    fresh = [(c, cm) for _, _, c, cm, st in proc_table() if st != "Z"]
+    if any("runsvdir" in c or cm == "runsvdir" for c, cm in fresh):
+        return
     try:
         subprocess.Popen(
             [RUNSVDIR, "-P", SVC_DIR],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True)
-        log(f"runsvdir dead and missing runsv for {missing} - relaunched runsvdir")
+        log("no runsvs alive - relaunched runsvdir once")
     except OSError as e:
         log(f"runsvdir relaunch FAILED: {e}")
 
