@@ -10,6 +10,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  * phone's Termux server on port [PORT]. Only the host changes with the
  * link in use:
  *  - Wi-Fi Direct (no router): http://192.168.49.1:8000 (phone is group owner)
+ *  - Phone hotspot / OEM direct variant: http://172.29.243.225:8000
+ *    (the phone's address on that link; the server binds it dynamically
+ *    whenever the hotspot interface carries it)
  *  - Home LAN: http://192.168.254.211:8000 (the phone's usual LAN address)
  *  - This device itself: http://127.0.0.1:8000
  *
@@ -50,7 +53,14 @@ object FlameServer {
     /** Phone's usual home-LAN address. */
     const val LAN_HOST = "192.168.254.211"
 
+    /** Phone's address on its hotspot / OEM direct-variant link
+     *  (172.29.x.x). The Termux server binds this dynamically while the
+     *  hotspot interface carries it (media_binds_watcher), so a TV that
+     *  joined that link reaches the full server here with no discovery. */
+    const val HOTSPOT_HOST = "172.29.243.225"
+
     const val DIRECT_BASE = "http://$DIRECT_HOST:$PORT"
+    const val HOTSPOT_BASE = "http://$HOTSPOT_HOST:$PORT"
     const val LAN_BASE = "http://$LAN_HOST:$PORT"
     const val LOOPBACK_BASE = "http://127.0.0.1:$PORT"
 
@@ -58,7 +68,8 @@ object FlameServer {
      *  answers (setup, update checks, downloads). Direct first: with no
      *  router the direct link is the only path, and the probe fails fast
      *  when it is down. */
-    val PREWIRED_BASES: List<String> = listOf(DIRECT_BASE, LAN_BASE, LOOPBACK_BASE)
+    val PREWIRED_BASES: List<String> =
+        listOf(DIRECT_BASE, HOTSPOT_BASE, LAN_BASE, LOOPBACK_BASE)
 
     /** http://<host>:8000 for a bare host/IP (IPv6 bracketed). */
     fun baseForHost(host: String): String {
