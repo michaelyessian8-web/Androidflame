@@ -24,6 +24,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
 
 /** Live state of the Wi-Fi Direct (peer-to-peer) link, for the UI. */
 data class DirectState(
@@ -622,4 +627,38 @@ object DirectLink {
             ", then try again."
         else -> "Couldn't $what (error $reason). Try again."
     }
+
+    /** UDP broadcast port used for the "Force TV Update" signal. */
+    const val UDP_PORT = 18888
+    /** UDP broadcast message: "UPDATE_CHECK" sent over the p2p network. */
+    const val UPDATE_CHECK_MSG = "FLAMETV_FORCE_UPDATE"
+
+    /** Phone: send a UDP broadcast to force the TV to check for updates. */
+    fun forceUpdate(context: Context) {
+        ensureInit(context)
+        val app = appContext ?: context.applicationContext
+        if (!hasPermission(context)) {
+            _state.update { it.copy(message = "Allow the nearby-devices permission first.") }
+            return
+        }
+        val st = _state.value
+        // Only the group owner (phone) sends the broadcast; the TV listens.
+        if (!st.isGroupOwner) {
+            _state.update { it.copy(message = "Only the phone (group owner) can send the force-update signal.") }
+            return
+        }
+        // Broadcast to all devices on the Wi-Fi Direct network
+        try {
+            val socket = DatagramSocket()
+            val broadcastAddr = InetAddress.getByName("255.255.255.255")
+            val sendAddr = InetSocketAddress(broadcastAddr, UDP_PORT)
+            val msg = UPDATE_CHECK_MSG.toByteArray(StandardCharsets.UTF_8)
+            socket.send(DatagramPacket(msg, msg.size, sendAddr))
+            socket.close()
+            _state.update { it.copy(message = "Force-update signal sent to TV") }
+        } catch (e: Exception) {
+            _state.update { it.copy(message = "Force-update failed: ${e.message}") }
+        }
+    }
+
 }

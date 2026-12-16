@@ -304,6 +304,16 @@ fun ServerSetupScreen(
                     }
             ) { Text("Reconnect direct link", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
 
+            // Phone-only: force the TV to check for updates right now
+            if (!isTelevision && direct.isGroupOwner) {
+                Button(
+                    onClick = { viewModel.forceUpdateTv() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A2A32), contentColor = Color.White),
+                    modifier = Modifier.height(50.dp)
+                        .tvActivate { viewModel.forceUpdateTv() }
+                ) { Text("Force TV update now", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+            }
+
             Button(
                 onClick = {
                     if (isTelevision) viewModel.disconnectDirectLink()

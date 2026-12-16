@@ -28,6 +28,11 @@ import com.flametv.update.ReleaseInfo
 import com.flametv.update.UpdateChecker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -156,7 +161,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             // a mirror update downloads automatically over the direct
             // link (bypassing the 6-hour throttle).
             checkForUpdates(force = true)
+            // Start the UDP listener so the phone can force-update this TV
+            startForceUpdateListener(app)
         } else if (!st.groupFormed && appliedDirectUrl != null) {
+            // Stop the UDP listener when the direct link drops
+            udpUpdateListenerThread?.interrupt()
+            udpUpdateListenerThread = null
             appliedDirectUrl = null
             val current = preferences.settings.first()
             if (current.serverUrl.contains("192.168.49.")) {
@@ -1030,3 +1040,40 @@ data class StreamPlayback(
  *  file that is already in the library. */
 fun normalizedTitle(value: String): String =
     value.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+
+    /** Phone: broadcast a force-update signal over the Wi-Fi Direct link
+     *  so the TV immediately checks for app updates (instead of waiting up
+     *  to a minute for its scheduled check). Requires being the group owner. */
+    fun forceUpdateTv() {
+        DirectLink.forceUpdate(getApplication())
+    }
+
+    /** TV: once the direct link is formed, start a UDP listener that forces
+     *  an update check whenever the phone broadcasts "FLAMETV_FORCE_UPDATE". */
+    private var udpUpdateListenerThread: Thread? = null
+    private fun startForceUpdateListener(app: Context) {
+        // Idempotent: only one listener at a time
+        udpUpdateListenerThread?.interrupt()
+        udpUpdateListenerThread = null
+        udpUpdateListenerThread = Thread {
+            val socket = DatagramSocket(DirectLink.UDP_PORT)
+            val buffer = ByteArray(1024)
+            while (!Thread.currentThread().isInterrupted) {
+                try {
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    socket.receive(packet)
+                    val payload = String(packet.data, 0, packet.length, StandardCharsets.UTF_8).trim()
+                    if (payload == DirectLink.UPDATE_CHECK_MSG) {
+                        viewModelScope.launch(Dispatchers.Main) {
+                            checkForUpdates(force = true)
+                        }
+                    }
+                } catch (e: Exception) {
+                    break // socket closed
+                }
+            }
+        }
+        udpUpdateListenerThread!!.isDaemon = true
+        udpUpdateListenerThread!!.start()
+    }
+}
