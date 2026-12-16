@@ -141,25 +141,31 @@ object AppNet {
         if (boundNetwork != null || bindJob?.isActive == true) return
         bindJob = scope.launch {
             // The p2p Network can lag the group-formed callback by a
-            // moment; poll briefly instead of failing sync/playback.
-            var tries = 0
-            var found = false
-            while (isActive && tries++ < 30) {
+            // long time on some TV firmwares; poll until bound (or the
+            // link drops and this job is cancelled). Giving up after a
+            // fixed window left every socket on the default network -
+            // the wrong network - until the next link flap, which made
+            // sync, updates and playback all silently use the dead
+            // Ethernet/home-Wi-Fi path instead of the direct link.
+            var notVisibleAnnounced = false
+            var bindFailAnnounced = false
+            while (isActive) {
                 val net = findP2pNetwork(cm)
                 if (net != null) {
-                    found = true
                     if (setProcessNetwork(cm, net)) {
                         boundNetwork = net
                         recordEvent("bound process to Wi-Fi Direct network (sync/playback/proxy egress here)")
-                    } else {
-                        recordEvent("found Wi-Fi Direct network but the process bind failed")
+                        break
                     }
-                    break
+                    if (!bindFailAnnounced) {
+                        bindFailAnnounced = true
+                        recordEvent("found Wi-Fi Direct network but the process bind failed - retrying")
+                    }
+                } else if (!notVisibleAnnounced) {
+                    notVisibleAnnounced = true
+                    recordEvent("Wi-Fi Direct network not visible yet - keeps retrying while the link is up")
                 }
-                delay(2_000)
-            }
-            if (isActive && !found) {
-                recordEvent("Wi-Fi Direct network not visible yet - will retry when the link changes")
+                delay(5_000)
             }
         }
     }
