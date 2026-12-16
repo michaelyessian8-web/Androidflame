@@ -601,6 +601,55 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if with_body:
             self.wfile.write(page)
 
+    # -- Direct install endpoint for new users ------------------------------
+    def _serve_install_apk(self):
+        # First-install bootstrap: any device that has NO FlameTV yet can
+        # open http://<phone>:8000/install in a browser, get served the
+        # APK directly (auth-exempt), and sideload it. No pre-existing
+        # app, no typed server URL - just join DIRECT-FlameTV (or the
+        # same LAN) and tap Install.
+        directory = getattr(self, "directory", None)
+        apk_path = os.path.join(directory or ".", "FlameTV.apk") if directory else None
+        if not apk_path or not os.path.isfile(apk_path):
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            body = b"FlameTV.apk not installed on this phone yet."
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
+        size = os.path.getsize(apk_path)
+        if self.command == "HEAD":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Disposition", 'attachment; filename="FlameTV.apk"')
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Last-Modified", self.date_time_string(os.path.getmtime(apk_path)))
+            self.end_headers()
+            return
+        f = open(apk_path, "rb")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.android.package-archive")
+        # Force a download (not an inline view) so TV browsers save the
+        # installer instead of choking on / trying to play it.
+        self.send_header("Content-Disposition", 'attachment; filename="FlameTV.apk"')
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Last-Modified", self.date_time_string(os.path.getmtime(apk_path)))
+        self.end_headers()
+        try:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            f.close()
+
     # -- Liveness probe -----------------------------------------------------
     def _health(self):
         # Tiny unauthenticated endpoint used by the in-process watchdog and
@@ -1357,11 +1406,24 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self._is_absolute_uri():
             self._proxy_http()
             return
-        if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
+        # Captive portal detection endpoints - Android/iOS hit these
+        # when joining a network with no internet. We redirect to /install
+        # so the browser opens and auto-downloads the APK.
+        clean = self.path.split("?", 1)[0].rstrip("/")
+        if clean in ("/generate_204", "/gen_204", "/hotspot-detect.html",
+                     "/ncsi.txt", "/connecttest.txt", "/redirect"):
+            self.send_response(302)
+            self.send_header("Location", "/install")
+            self.end_headers()
+            return
+        if clean in ("/healthz", "/health"):
             self._health()
             return
-        if self.path.split("?", 1)[0].rstrip("/") in ("/download", "/install"):
+        if clean in ("/download",):
             self._download_page(True)
+            return
+        if clean in ("/install", "/install.apk"):
+            self._serve_install_apk()
             return
         if self.path.split("?", 1)[0].rstrip("/") == "/flametv-version.json":
             self._apk_version()
@@ -1410,7 +1472,7 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0].rstrip("/") in ("/healthz", "/health"):
             self._health()
             return
-        if self.path.split("?", 1)[0].rstrip("/") in ("/download", "/install"):
+        if self.path.split("?", 1)[0].rstrip("/") in ("/download",):
             self._download_page(False)
             return
         if self.path.split("?", 1)[0].startswith("/stream/"):
