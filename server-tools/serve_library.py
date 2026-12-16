@@ -677,6 +677,14 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
                         (st.get("tags") or {}).get("language") or ""
                     )
         target_w = min(src_w, max_w) if src_w else max_w
+        # Best format for this setup: >1080p sources re-encode at 720p.
+        # Decoding 4K HEVC + encoding 1080p on the phone CPU runs below
+        # realtime and stalls playback; 720p H.264 plays smoothly and
+        # still looks right on a TV fed over Wi-Fi Direct/LAN. Sources
+        # at <=1080p keep the requested width (TV 1920 / phone 1280).
+        if src_w > 1920:
+            target_w = min(target_w, 1280)
+        eff_h = 1080 if target_w >= 1920 else 720
         bitrate, maxrate, bufsize = _transcode_ladder(target_w)
 
         maps = []
@@ -707,7 +715,7 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
                 "-vf",
                 "scale=w='min(%d,iw)':h='min(%d,ih)':"
                 "force_original_aspect_ratio=decrease:"
-                "force_divisible_by=2,format=yuv420p" % (max_w, max_h),
+                "force_divisible_by=2,format=yuv420p" % (target_w, eff_h),
             ]
             if encoder == "mediacodec":
                 cmd += [

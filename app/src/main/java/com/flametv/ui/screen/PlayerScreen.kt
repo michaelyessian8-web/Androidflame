@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -189,6 +190,31 @@ private fun shouldAutoTranscode(
         cause = cause.cause
     }
     return false
+}
+
+/**
+ * True when the video track is one this class of device almost never
+ * decodes natively, so switching to the server transcode up front (at
+ * track discovery, before any decoder error) beats fail-then-retry:
+ * Dolby Vision (no MediaCodec DV decode on TV boxes), AV1/VP9 (rarely
+ * HW-decoded), HEVC Main10 (codec-string profile 2, e.g.
+ * "hev1.2.4.L150.B0" - the 10-bit profile cheap decoders reject), and
+ * HEVC above 1080p (2160p decode stalls/fails on TV SoCs). Plain HEVC
+ * 1080p Main is NOT forced - capable decoders play it natively and
+ * shouldAutoTranscode remains the safety net if one can't.
+ */
+private fun shouldProactivelyTranscode(format: Format): Boolean {
+    val mime = format.sampleMimeType.orEmpty()
+    if (mime.contains("dolby", ignoreCase = true)) return true
+    if (mime == MimeTypes.VIDEO_AV1 || mime == MimeTypes.VIDEO_VP9) return true
+    if (mime != MimeTypes.VIDEO_H265) return false
+    if (format.width > 1920 || format.height > 1080) return true
+    // HEVC Main10 via codec-string profile token: hev1.PP.LL....
+    // PP's low 5 bits are profile_idc (2 = Main10).
+    val codecs = format.codecs.orEmpty()
+    val pp = codecs.substringAfter("hev1.", "").substringBefore(".").toIntOrNull()
+        ?: codecs.substringAfter("hvc1.", "").substringBefore(".").toIntOrNull()
+    return pp != null && (pp and 0x1F) == 2
 }
 
 /**
@@ -634,7 +660,19 @@ fun PlayerScreen(
                 val opts = mutableListOf<AudioTrackOption>()
                 for (group in tracks.groups) {
                     if (group.type == C.TRACK_TYPE_VIDEO && sourceVideoMime.isBlank()) {
-                        sourceVideoMime = group.getTrackFormat(0).sampleMimeType.orEmpty()
+                        val vfmt = group.getTrackFormat(0)
+                        sourceVideoMime = vfmt.sampleMimeType.orEmpty()
+                        // Proactive convert: DV/AV1/VP9/Main10/4K-HEVC
+                        // switches to the server transcode now, before
+                        // the decoder gets a chance to fail. Evaluated
+                        // once per item (sourceVideoMime guard), so a
+                        // manual "play original" choice is never undone.
+                        if (!useTranscoded && !audioProbePending && !playbackReachedReady &&
+                            shouldProactivelyTranscode(vfmt)
+                        ) {
+                            useTranscoded = true
+                            hint = "Re-encoding a compatible stream…"
+                        }
                     }
                     if (group.type != C.TRACK_TYPE_AUDIO) continue
                     for (i in 0 until group.length) {
