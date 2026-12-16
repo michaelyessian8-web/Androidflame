@@ -218,8 +218,49 @@ def ensure_queue():
             rpc({"method": "session-set",
                  "arguments": {"download-queue-size": 12}}, sid)
             log(f"transmission download-queue-size was {queue} (daemon restart?) - reset to 12")
+        ensure_omega_priority(rpc, sid)
     except Exception:
         pass  # daemon down/restarting: next cycle
+
+
+# The Omega download (user-designated priority torrent) always wins
+# bandwidth: high priority, top of the queue, running. Every other
+# incomplete torrent sits at low bandwidth priority so it can never
+# shoulder Omega aside, but is never stopped for this. bandwidthPriority
+# RPC enum: -1 low, 0 normal, 1 high. Only repairs drift (logs once per
+# fix), so a healthy cycle is silent.
+OMEGA_HASH = "048b68247000df4af0ae37fb6e4af46d1157db37"
+
+
+def ensure_omega_priority(rpc, sid):
+    _, body = rpc({"method": "torrent-get",
+                   "arguments": {"fields": ["id", "name", "hashString",
+                                            "percentDone", "status",
+                                            "bandwidthPriority",
+                                            "queuePosition"]}}, sid)
+    torrents = json.loads(body)["arguments"].get("torrents", [])
+    omega = next((t for t in torrents
+                  if t.get("name", "").lower() == "omega"
+                  or t.get("hashString", "").lower() == OMEGA_HASH), None)
+    if omega is None or omega.get("percentDone", 0) >= 1:
+        return
+    oid = omega["id"]
+    if omega.get("bandwidthPriority") != 1 or omega.get("queuePosition") != 0:
+        rpc({"method": "torrent-set",
+             "arguments": {"ids": [oid], "bandwidthPriority": 1,
+                           "queuePosition": 0}}, sid)
+        log("Omega priority restored (bandwidth=high, queue top)")
+    if omega.get("status") == 0:  # stopped
+        rpc({"method": "torrent-start", "arguments": {"ids": [oid]}}, sid)
+        log("Omega was stopped - restarted (priority download)")
+    demote = [t["id"] for t in torrents
+              if t["id"] != oid and t.get("percentDone", 0) < 1
+              and t.get("bandwidthPriority") != -1]
+    if demote:
+        rpc({"method": "torrent-set",
+             "arguments": {"ids": demote, "bandwidthPriority": -1}}, sid)
+        log(f"demoted {len(demote)} other incomplete torrent(s) to low "
+            "bandwidth priority (Omega first)")
 
 
 def ensure_encode(procs):
