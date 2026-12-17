@@ -1,17 +1,23 @@
 package com.flametv.ui.screen
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -49,7 +55,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
-import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -64,7 +69,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
-import com.flametv.automation.DeviceRole
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.nextEpisodeAfter
@@ -92,153 +96,6 @@ private const val INTRO_MIN_SKIP_MS = 90_000L
 /** Show the Up Next card this close to the end (closing credits). */
 private const val CREDITS_WINDOW_MS = 120_000L
 
-/**
- * True when a playback failure is a codec/decoder problem (e.g. this
- * device's MediaCodec rejects an HEVC Main10 file) rather than a network
- * or parsing failure - the case the compatible-stream transcode fixes.
- * Checks the Media3 decoder-error code range (3001-3004), the wrapped
- * cause chain (DecoderInitializationException / MediaCodec exceptions),
- * and codec keywords in messages.
- */
-private fun isCodecError(error: PlaybackException): Boolean {
-    if (error.errorCode in 3001..3004) return true
-    var cause: Throwable? = error
-    while (cause != null) {
-        val name = cause.javaClass.simpleName.lowercase()
-        if (name.contains("decoder") || name.contains("mediacodec")) return true
-        val msg = cause.message?.lowercase().orEmpty()
-        if (msg.contains("mediacodec") || msg.contains("decoder") ||
-            msg.contains("decoding failed") || msg.contains("video/hevc") ||
-            msg.contains("video/av01") || msg.contains("video/vp9") ||
-            msg.contains("unsupported profile") || msg.contains("unsupported level")
-        ) return true
-        cause = cause.cause
-    }
-    return false
-}
-
-/**
- * True when the source is plain H.264 (video/avc) - a codec every phone/TV
- * decodes natively, so the compatible-stream transcode is never needed.
- * The actual stream MIME (from onTracksChanged) wins over filename hints.
- */
-private fun isNativeH264(fileName: String, url: String, videoMime: String): Boolean {
-    if (videoMime == MimeTypes.VIDEO_H264) return true
-    val name = (fileName + " " + url).lowercase()
-    return name.contains("x264") || name.contains("h264") ||
-        name.contains("avc1") || name.contains(".avc.")
-}
-
-/**
- * Auto-switch to the server-transcoded (?tr=1) stream ONLY when the
- * failure is clearly an unsupported-source-codec case (e.g. HEVC Main10 /
- * AV1 / VP9 on a device whose MediaCodec rejects it) AND the source
- * actually is such a codec. This prevents false positives on plain
- * H.264 files (e.g. Wildwood): a transient decoder/network glitch on an
- * H.264 file must NOT trigger the no-seek live transcode stream, which
- * would freeze/restart playback. Batman (x265/10bit) still auto-switches.
- *
- * Two extra guards:
- *  - If playback already reached READY (heuristic cases only), this
- *    device CAN decode the file; any later error is transient and must
- *    never restart it transcoded. An explicit hard-codec stream MIME
- *    (incl. Dolby Vision) bypasses this: the decoder error itself is
- *    conclusive proof, READY or not.
- *  - The real video MIME from the stream beats filename guessing:
- *    video/avc (H.264) never switches; hevc/av01/vp9 may. The filename
- *    heuristic is only a fallback before tracks are known.
- */
-private fun shouldAutoTranscode(
-    error: PlaybackException,
-    fileName: String,
-    url: String,
-    videoMime: String = "",
-    reachedReady: Boolean = false
-): Boolean {
-    // Explicit hard-codec stream MIME (HEVC/AV1/VP9/Dolby Vision): a
-    // decoder error here is conclusive - this device cannot decode the
-    // stream - even if STATE_READY was briefly reached (audio up, video
-    // decoder dying on frame one) or the MIME is "video/dolby-vision"
-    // (which previously vetoed the filename heuristic entirely, e.g.
-    // Street Fighter 2160p H.265 DV on the TV: hardMime missed DV, the
-    // non-blank-MIME veto fired, and auto-transcode never happened).
-    val hardMime = videoMime == MimeTypes.VIDEO_H265 || videoMime == MimeTypes.VIDEO_AV1 ||
-        videoMime == MimeTypes.VIDEO_VP9 || videoMime.contains("dolby", ignoreCase = true)
-    if (!hardMime) {
-        if (reachedReady) return false
-        if (videoMime.isNotBlank()) return false
-        if (isNativeH264(fileName, url, videoMime)) return false
-        val name = (fileName + " " + url).lowercase()
-        val looksLikeHardCodec = name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
-            name.contains("10bit") || name.contains("10-bit") || name.contains("hi10") ||
-            name.contains("av01") || name.contains(" av1") || name.contains(".av1") ||
-            name.contains("vp9") || name.contains("vp09") || name.contains("hdr10") ||
-            name.contains("main10") || name.contains("hev1") || name.contains("hvc1") ||
-            name.contains("dovi") || name.contains("dolby vision")
-        if (!looksLikeHardCodec) return false
-    }
-    if (error.errorCode in 3001..3004) return true
-    var cause: Throwable? = error
-    while (cause != null) {
-        val cn = cause.javaClass.simpleName.lowercase()
-        val m = cause.message?.lowercase().orEmpty()
-        if (cn.contains("mediacodec") || cn.contains("decoder")) return true
-        if (m.contains("video/hevc") || m.contains("video/av01") || m.contains("main10") ||
-            m.contains("unsupported profile") || m.contains("unsupported level") ||
-            m.contains("decoder") || m.contains("mediacodec") || m.contains("decoding failed")
-        ) return true
-        cause = cause.cause
-    }
-    return false
-}
-
-/**
- * True when the video should ALWAYS go through the server transcode
- * up front (at track discovery, before any decoder error): every
- * non-H.264 codec. H.264 (video/avc) is the one format every phone/TV
- * decodes natively and is never forced. Everything else - HEVC (incl.
- * Dolby Vision / Main10, whose MKV track MIME and missing codec
- * string often hide the profile from onTracksChanged), AV1, VP9, or a
- * blank MIME with a hard-codec filename - converts to H.264/AAC on
- * the phone, which plays correctly everywhere this setup reaches.
- * Devices that could decode HEVC natively trade a little quality/CPU
- * for certainty; that is the requested behaviour for this setup. The
- * error gate (shouldAutoTranscode) remains as the safety net for
- * anything missed here (blank MIME + plain filename, audio failures).
- */
-private fun shouldProactivelyTranscode(format: Format, fileName: String, url: String): Boolean {
-    val mime = format.sampleMimeType.orEmpty()
-    if (mime == MimeTypes.VIDEO_H264) return false
-    if (mime.isNotBlank()) return true
-    // MIME unknown yet (rare): filename heuristic, mirrors the gate.
-    val name = (fileName + " " + url).lowercase()
-    if (name.contains("x264") || name.contains("h264") || name.contains("avc1")) return false
-    return name.contains("x265") || name.contains("hevc") || name.contains("h265") ||
-        name.contains("10bit") || name.contains("10-bit") || name.contains("hi10") ||
-        name.contains("av01") || name.contains(" av1") || name.contains(".av1") ||
-        name.contains("vp9") || name.contains("vp09") || name.contains("hdr10") ||
-        name.contains("main10") || name.contains("dovi") || name.contains("dolby vision") ||
-        name.contains("2160p")
-}
-
-/**
- * Builds the compatible-stream (transcoded) URL for an item.
- *
- * The built-in APK server (:8100) serves files directly and cannot
- * transcode, but the Termux server (:8000, same folder on the host
- * phone) re-encodes with ffmpeg via ?tr=1 - so library URLs that came
- * from :8100 are rewritten to :8000 (same host) for the transcoded
- * request. URLs already on :8000 (or any other port) pass through.
- */
-private fun compatibleStreamUrl(url: String, resumeMs: Long, maxWidth: Int): String {
-    val base = if (url.contains(":8100/")) url.replaceFirst(":8100/", ":8000/") else url
-    val sep = if (base.contains("?")) "&" else "?"
-    val start = if (resumeMs > 0) "&start=$resumeMs" else ""
-    // Server scales the re-encode to fit this device: phones get a
-    // cheaper 720p encode (smoother, less phone/server load), TVs
-    // keep up to 1080p.
-    return base + sep + "tr=1&w=$maxWidth" + start
-}
 
 /**
  * Single-active-player registry: only one ExoPlayer may stream at a
@@ -449,42 +306,31 @@ fun PlayerScreen(
     val initialResumeMs = remember(item.id, item.url, startFromBeginning) {
         if (startFromBeginning) 0L else item.resumePositionMs
     }
-    // Compatible-stream mode: server re-encodes to H.264 (?tr=1) for
-    // devices whose decoder cannot handle the source codec (e.g. HEVC
-    // 10-bit on some phones, while TVs decode it fine). The resume
-    // offset is baked into the transcode request instead of a seek.
-    var useTranscoded by remember(item.id) { mutableStateOf(false) }
-    var codecError by remember(item.id) { mutableStateOf(false) }
-    // Transcode start offset (ms). For transcoded streams, seeking means
-    // restarting ffmpeg from a new offset because the live transcode has
-    // no seekable timeline.
-    var transcodeStartMs by remember(item.id, startFromBeginning) { mutableLongStateOf(initialResumeMs) }
-    // One-shot audio-decoder probe: on a decoder error (often the forced
-    // English track is DTS/TrueHD this device cannot decode) retry once
-    // with audio disabled. If that reaches READY the video codec is fine
-    // and only audio is unsupported, so flip to the transcoded stream
-    // (AAC sound) automatically; if it fails too, the panel shows below.
-    var audioProbeDone by remember(item.id) { mutableStateOf(false) }
-    var audioProbePending by remember(item.id) { mutableStateOf(false) }
     // Tracks whether auto-skip opening credits has run for this playback
     // session so it only seeks once, not on every state change.
     var autoSkipDone by remember(item.id) { mutableStateOf(false) }
-    val effectiveResumeMs = if (useTranscoded) 0L else initialResumeMs
-    val isTelevisionDevice = remember(context) { DeviceRole.isTelevision(context) }
-    val transcodeMaxWidth = if (isTelevisionDevice) 1920 else 1280
-    val streamUrl = remember(item.url, useTranscoded, transcodeStartMs, transcodeMaxWidth) {
-        if (!useTranscoded) {
-            // Offline-first on the phone: a downloaded torrent file in
-            // the local library folder plays directly from storage.
-            // Falls back to the server URL on TVs / missing files.
-            localLibraryFile(item.url, item.fileName)
-                ?.let { Uri.fromFile(it).toString() } ?: item.url
-        } else {
-            compatibleStreamUrl(item.url, transcodeStartMs, transcodeMaxWidth)
-        }
+    // User's persistent choice of playback path
+    var chosenPath by remember(item.id) { mutableStateOf<String?>(null) }  // null, "converted", "external"
+    // User-requested conversion: triggers on-demand conversion to H.264/AAC
+    var convertRequested by remember(item.id) { mutableStateOf(false) }
+    // User-requested external player intent
+    var externalPlayerRequested by remember(item.id) { mutableStateOf(false) }
+    val effectiveResumeMs = initialResumeMs
+    val streamUrl = remember(item.url) {
+        // Offline-first on the phone: a downloaded torrent file in
+        // the local library folder plays directly from storage.
+        // Falls back to the server URL on TVs / missing files.
+        localLibraryFile(item.url, item.fileName)
+            ?.let { Uri.fromFile(it).toString() } ?: item.url
     }
     val containerFocus = remember { FocusRequester() }
     val nextFocus = remember { FocusRequester() }
+    val retryFocus = remember { FocusRequester() }
+    val convertFocus = remember { FocusRequester() }
+    val externalFocus = remember { FocusRequester() }
+    val externalPlayerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { }
     var audioChoice by remember(item.id) { mutableIntStateOf(-1) }
     var textChoice by remember(item.id) { mutableIntStateOf(-1) }
     // Audio-language dropdown: options rebuilt from onTracksChanged. English
@@ -492,18 +338,6 @@ fun PlayerScreen(
     // also starts with English as preferred language), then the dropdown
     // lets the viewer override it.
     var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
-    // Actual video codec MIME from the stream (e.g. "video/avc") plus
-    // whether playback ever reached READY. Together they decide whether a
-    // decoder error may auto-switch to the compatible transcode: never
-    // for native H.264, never after successful playback started.
-    var sourceVideoMime by remember(item.id) { mutableStateOf("") }
-    var playbackReachedReady by remember(item.id) { mutableStateOf(false) }
-    var showAudioMenu by remember(item.id) { mutableStateOf(false) }
-    var englishForced by remember(item.id) { mutableStateOf(false) }
-    val audioTrackRefs = remember(item.id) { mutableListOf<Pair<Tracks.Group, Int>>() }
-    val retryFocus = remember { FocusRequester() }
-    val transcodeFocus = remember { FocusRequester() }
-    val originalFocus = remember { FocusRequester() }
 
     // Keep the screen awake while the player is open; restore the
     // system brightness override when leaving.
@@ -578,12 +412,10 @@ fun PlayerScreen(
         showLevel("Brightness", b)
     }
 
-    val player = remember(item.id, streamUrl, settings.username, startFromBeginning, useTranscoded) {
+    val player = remember(item.id, streamUrl) {
         val httpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            // Transcoding startup (decode + first GOP encode) can be slow
-            // on a phone CPU; give the compatible stream more slack.
-            .readTimeout(if (useTranscoded) 60 else 30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .apply {
                 if (settings.username.isNotBlank()) {
                     addInterceptor(Interceptor { chain ->
@@ -624,17 +456,7 @@ fun PlayerScreen(
             .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
-            .setLoadControl(
-                DefaultLoadControl.Builder()
-                    .setPrioritizeTimeOverSizeThresholds(true)
-                    .setBufferDurationsMs(
-                        if (useTranscoded) 30_000 else 15_000,
-                        if (useTranscoded) 120_000 else 60_000,
-                        if (useTranscoded) 3_000 else 1_500,
-                        if (useTranscoded) 8_000 else 3_000
-                    )
-                    .build()
-            )
+            .setLoadControl(DefaultLoadControl.Builder().build())
             .build()
             .apply {
                 // Always prefer English audio (and English text when
@@ -650,15 +472,9 @@ fun PlayerScreen(
                 // even when a server sends application/octet-stream, so MP4,
                 // MKV, MOV, WebM, AVI, TS/M2TS, MPG, WMV, FLV, 3GP, OGV,
                 // VOB and RMVB all play the same way.
-                if (useTranscoded) {
-                    // The server transcode always outputs fragmented MP4,
-                    // whatever container the source file is - say so.
-                    mediaBuilder.setMimeType(MimeTypes.VIDEO_MP4)
-                } else {
-                    com.flametv.data.parser.TorrentFilenameParser
-                        .mimeTypeForFile(item.fileName.ifBlank { item.url })
-                        ?.let { mediaBuilder.setMimeType(it) }
-                }
+                com.flametv.data.parser.TorrentFilenameParser
+                    .mimeTypeForFile(item.fileName.ifBlank { item.url })
+                    ?.let { mediaBuilder.setMimeType(it) }
                 item.subtitleUrl?.let { sub ->
                     val mime = when {
                         sub.endsWith(".vtt", true) -> MimeTypes.TEXT_VTT
@@ -712,21 +528,13 @@ fun PlayerScreen(
         }
     }
 
-    DisposableEffect(player, effectiveResumeMs) {
+    DisposableEffect(player) {
         var resumeSeekDone = false
         val listener = object : Player.Listener {
             override fun onTracksChanged(tracks: Tracks) {
                 audioTrackRefs.clear()
                 val opts = mutableListOf<AudioTrackOption>()
                 for (group in tracks.groups) {
-                    if (group.type == C.TRACK_TYPE_VIDEO && sourceVideoMime.isBlank()) {
-                        val vfmt = group.getTrackFormat(0)
-                        sourceVideoMime = vfmt.sampleMimeType.orEmpty()
-                        // No proactive transcode: the server transcode (?tr=1) is
-                        // live/no-seek and breaks fast-forward. Play directly like
-                        // a normal file player; onPlayerError falls back to
-                        // transcode only on a real decoder failure before READY.
-                    }
                     if (group.type != C.TRACK_TYPE_AUDIO) continue
                     for (i in 0 until group.length) {
                         val fmt = group.getTrackFormat(i)
@@ -762,19 +570,14 @@ fun PlayerScreen(
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
-                    playbackReachedReady = true
                     playbackError = ""
-                    codecError = false
-                    // No auto/probe transcode switches; behave like a normal player.
                     // Recovery seek: after an auto-retry or manual Retry we
                     // re-prepared from scratch; jump back to where playback
-                    // died instead of restarting the title. For live transcode
-                    // streams (no seekable timeline) the offset is baked into
-                    // transcodeStartMs, so do not seek again here.
+                    // died instead of restarting the title.
                     if (pendingSeekMs > 0) {
                         val target = pendingSeekMs
                         pendingSeekMs = 0
-                        if (!useTranscoded && (player.duration <= 0 || target < player.duration)) {
+                        if (player.duration <= 0 || target < player.duration) {
                             player.seekTo(target)
                         }
                     }
@@ -782,14 +585,13 @@ fun PlayerScreen(
                         resumeSeekDone = true
                         // Guard against a stale saved position past the
                         // (possibly re-downloaded) file's real duration.
-                        if (!useTranscoded && (player.duration <= 0 || effectiveResumeMs < player.duration)) {
+                        if (player.duration <= 0 || effectiveResumeMs < player.duration) {
                             player.seekTo(effectiveResumeMs)
                         }
                     }
                     // Auto-skip opening credits/recap for TV episodes when
                     // enabled - only when playback starts near the top of
                     // the episode, never when resuming mid-episode.
-                    // On transcode (no seek) restart from the skip offset.
                     if (!autoSkipDone && settings.autoSkipOpening && item.isTv) {
                         autoSkipDone = true
                         val resume = if (resumeSeekDone) effectiveResumeMs else 0L
@@ -797,13 +599,8 @@ fun PlayerScreen(
                             val dur = player.duration
                             val target = maxOf(resume, INTRO_MIN_SKIP_MS)
                             if (target > resume && (dur <= 0 || target < dur)) {
-                                if (useTranscoded) {
-                                    transcodeStartMs = target
-                                    hint = "Skipping opening credits…"
-                                } else {
-                                    player.seekTo(target)
-                                    hint = "Skipping opening credits…"
-                                }
+                                player.seekTo(target)
+                                hint = "Skipping opening credits…"
                             }
                         }
                     }
@@ -816,12 +613,8 @@ fun PlayerScreen(
                 // or manual) resumes from the same spot.
                 val pos = player.currentPosition.takeIf { it > 0 } ?: lastPositionMs
                 if (pos > 0) lastPositionMs = pos
-                // No auto-transcode. If codec is unsupported, show a clear error.
-                if (isCodecError(error) && !useTranscoded) {
-                    codecError = false
-                    playbackError = "This format isn't supported on this device. Convert it to a compatible H.264/AAC MP4 copy (same folder) and play that."
-                    return
-                }
+                // No auto-transcode: show a classified, actionable error.
+                playbackError = friendlyPlayerError(error)
                 // Auto-fix transport/parser hiccups: re-prepare the same
                 // stream and resume from the same position. Bounded to 2
                 // attempts per burst (budget reset after healthy playback).
@@ -839,10 +632,8 @@ fun PlayerScreen(
                     }
                     return
                 }
-                // Retries exhausted (or not retryable): show a classified,
-                // actionable message instead of a raw exception string.
-                playbackError = friendlyPlayerError(error)
-                codecError = false
+                // Retries exhausted (or not retryable): error message already
+                // shown above via friendlyPlayerError.
             }
         }
         player.addListener(listener)
@@ -859,13 +650,11 @@ fun PlayerScreen(
     }
 
     // Auto-save progress every 10 seconds while playing.
-    LaunchedEffect(player, useTranscoded, transcodeStartMs) {
+    LaunchedEffect(player) {
         while (true) {
             kotlinx.coroutines.delay(10_000)
             if (!transient && player.isPlaying && player.duration > 0) {
-                val pos = if (useTranscoded) transcodeStartMs + player.currentPosition else player.currentPosition
-                val dur = if (useTranscoded) 0L else player.duration
-                viewModel.saveProgress(item.id, pos, dur)
+                viewModel.saveProgress(item.id, player.currentPosition, player.duration)
             }
         }
     }
@@ -873,11 +662,11 @@ fun PlayerScreen(
     // Sample the playhead every 2s so auto-recovery resumes from the
     // exact spot playback died at; ~10s of healthy playback resets the
     // auto-retry budget for the next hiccup.
-    LaunchedEffect(player, useTranscoded, transcodeStartMs) {
+    LaunchedEffect(player) {
         while (true) {
             kotlinx.coroutines.delay(2_000)
             if (player.isPlaying && player.currentPosition > 0) {
-                lastPositionMs = if (useTranscoded) transcodeStartMs + player.currentPosition else player.currentPosition
+                lastPositionMs = player.currentPosition
                 if (++healthyTicks >= 5) {
                     healthyTicks = 0
                     autoRetryCount = 0
@@ -903,19 +692,53 @@ fun PlayerScreen(
         if (showNext) runCatching { nextFocus.requestFocus() }
     }
     LaunchedEffect(Unit) { runCatching { containerFocus.requestFocus() } }
+    LaunchedEffect(convertRequested) {
+        if (convertRequested) {
+            // Trigger the conversion script in background
+            val script = "/data/data/com.termux/files/home/flametv/server-tools/convert_incompatible_videos.sh"
+            val proc = Runtime.getRuntime().exec(arrayOf("bash", script, "/storage/emulated/0/FlameTV"))
+            // Check after conversion
+            LaunchedEffect(Unit) {
+                kotlinx.coroutines.delay(8_000)
+                val baseName = item.fileName.substringBeforeLast(".")
+                val tmp = File("/storage/emulated/0/FlameTV/${baseName}.compatible.mp4")
+                if (tmp.exists() && tmp.isFile) {
+                    chosenPath = "converted"
+                    hint = "Converted copy ready – playing now"
+                } else {
+                    hint = "Conversion timed-out or failed. Try external player."
+                }
+                // Clear hint after a pause
+                LaunchedEffect(hint) {
+                    kotlinx.coroutines.delay(3_000)
+                    hint = ""
+                }
+            }
+        }
+    }
+    LaunchedEffect(externalPlayerRequested) {
+        if (externalPlayerRequested) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(item.url), "video/*")
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+            } catch (e: ActivityNotFoundException) {
+                hint = "No video player installed on this device."
+                LaunchedEffect(hint) {
+                    kotlinx.coroutines.delay(2_000)
+                    hint = ""
+                }
+            }
+        }
+    }
 
     // When the error panel appears, move remote focus onto its buttons.
-    // Without this, focus stays on the video surface (which swallows
-    // D-pad keys), so the transcode/retry buttons could not be reached
-    // from a TV remote.
-    LaunchedEffect(playbackError, codecError, useTranscoded) {
+    LaunchedEffect(playbackError) {
         if (playbackError.isNotBlank()) {
-            val target = when {
-                codecError && !useTranscoded -> transcodeFocus
-                useTranscoded -> originalFocus
-                else -> retryFocus
-            }
-            runCatching { target.requestFocus() }
+            runCatching { retryFocus.requestFocus() }
         }
     }
 
@@ -953,28 +776,10 @@ fun PlayerScreen(
                     false
                 } else when (event.key) {
                     Key.DirectionLeft -> {
-                        if (useTranscoded) {
-                            val currentAbs = if (player.currentPosition > 0) transcodeStartMs + player.currentPosition else lastPositionMs
-                            val target = (currentAbs - 10_000L).coerceAtLeast(0L)
-                            lastPositionMs = target
-                            transcodeStartMs = target
-                            hint = "-10s"
-                        } else {
-                            player.seekBack(); hint = "-10s"
-                        }
-                        true
+                        player.seekBack(); hint = "-10s"; true
                     }
                     Key.DirectionRight -> {
-                        if (useTranscoded) {
-                            val currentAbs = if (player.currentPosition > 0) transcodeStartMs + player.currentPosition else lastPositionMs
-                            val target = (currentAbs + 10_000L).coerceAtLeast(0L)
-                            lastPositionMs = target
-                            transcodeStartMs = target
-                            hint = "+10s"
-                        } else {
-                            player.seekForward(); hint = "+10s"
-                        }
-                        true
+                        player.seekForward(); hint = "+10s"; true
                     }
                     Key.DirectionUp -> {
                         // Audio language dropdown (cycling never worked
@@ -1166,40 +971,68 @@ fun PlayerScreen(
                     modifier = Modifier.padding(top = 10.dp)
                 )
                 Text(
-                    "Tap Retry to resume from where it stopped. If it still fails, this format likely needs a compatible H.264/AAC MP4 copy.",
+                    "Tap Retry to resume from where it stopped. If it still fails, you can convert to H.264/AAC or open in an external player.",
                     color = Color(0xFFB3B3B3), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 6.dp)
                 )
-                Button(
-                    onClick = {
-                        playbackError = ""
-                        autoRetryCount = 0
-                        pendingSeekMs = lastPositionMs
-                        runCatching {
-                            currentMediaItem?.let { player.setMediaItem(it) }
-                            player.prepare()
-                            player.playWhenReady = true
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(top = 12.dp)
+                ) {
+                    // ▶︎ Retry direct
+                    Button(
+                        onClick = {
+                            playbackError = ""
+                            autoRetryCount = 0
+                            pendingSeekMs = lastPositionMs
+                            runCatching {
+                                player.setMediaItem(currentMediaItem!!)
+                                player.prepare()
+                                player.playWhenReady = true
+                            }
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
+                        modifier = Modifier.padding(top = 16.dp).focusRequester(retryFocus).tvActivate {
+                            playbackError = ""
+                            autoRetryCount = 0
+                            pendingSeekMs = lastPositionMs
+                            runCatching {
+                                player.setMediaItem(currentMediaItem!!)
+                                player.prepare()
+                                player.playWhenReady = true
+                            }
                         }
-                    },
-                    shape = RoundedCornerShape(8),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
-                    modifier = Modifier.padding(top = 16.dp).focusRequester(retryFocus).tvActivate {
-                        playbackError = ""
-                        autoRetryCount = 0
-                        pendingSeekMs = lastPositionMs
-                        runCatching {
-                            currentMediaItem?.let { player.setMediaItem(it) }
-                            player.prepare()
-                            player.playWhenReady = true
+                    ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+                    // 🔧 Convert & play compatible copy
+                    Button(
+                        onClick = {
+                            playbackError = ""
+                            convertRequested = true
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2196F3), contentColor = Color.White),
+                        modifier = Modifier.focusRequester(convertFocus).tvActivate {
+                            playbackError = ""
+                            convertRequested = true
                         }
-                    }
-                ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-                if (playbackError.isNotEmpty()) {
-                    Text(
-                        "If this format is unsupported, make a compatible H.264/AAC MP4 copy in the same folder and play that copy.",
-                        color = Color(0xFFB3B3B3), fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 12.dp)
-                    )
+                    ) { Text("🔧  Convert & play H.264", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+                    // ▶︎ Open in external player (VLC / MX Player)
+                    Button(
+                        onClick = {
+                            playbackError = ""
+                            externalPlayerRequested = true
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9C27B0), contentColor = Color.White),
+                        modifier = Modifier.focusRequester(externalFocus).tvActivate {
+                            playbackError = ""
+                            externalPlayerRequested = true
+                        }
+                    ) { Text("📱  Open in VLC/MX Player", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }
