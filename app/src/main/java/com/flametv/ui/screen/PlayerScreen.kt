@@ -14,7 +14,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -916,19 +918,54 @@ fun PlayerScreen(
         if (showNext) runCatching { nextFocus.requestFocus() }
     }
     LaunchedEffect(Unit) { runCatching { containerFocus.requestFocus() } }
+    LaunchedEffect(convertRequested) {
+        if (convertRequested) {
+            val script = "/data/data/com.termux/files/home/flametv/server-tools/convert_incompatible_videos.sh"
+            // Trigger the conversion script in background via a plain thread
+            Thread {
+                try {
+                    Runtime.getRuntime().exec(arrayOf("bash", script, "/storage/emulated/0/FlameTV"))
+                } catch (e: Exception) {
+                    hint = "Could not start conversion script."
+                }
+                // Check after conversion
+                Thread.sleep(8_000)
+                val baseName = item.fileName.substringBeforeLast(".")
+                val tmp = File("/storage/emulated/0/FlameTV/${baseName}.compatible.mp4")
+                if (tmp.exists() && tmp.isFile) {
+                    chosenPath = "converted"
+                    hint = "Converted copy ready – playing now"
+                } else {
+                    hint = "Conversion timed-out or failed. Try external player."
+                }
+                // Clear hint after a pause
+                Thread.sleep(3_000)
+                hint = ""
+            }.start()
+        }
+    }
+    LaunchedEffect(externalPlayerRequested) {
+        if (externalPlayerRequested) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(item.url), "video/*")
+                    addCategory(Intent.CATEGORY_DEFAULT)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+            } catch (e: ActivityNotFoundException) {
+                hint = "No video player installed on this device."
+            }
+        }
+    }
 
     // When the error panel appears, move remote focus onto its buttons.
     // Without this, focus stays on the video surface (which swallows
     // D-pad keys), so the transcode/retry buttons could not be reached
     // from a TV remote.
-    LaunchedEffect(playbackError, codecError, useTranscoded) {
+    LaunchedEffect(playbackError) {
         if (playbackError.isNotBlank()) {
-            val target = when {
-                codecError && !useTranscoded -> transcodeFocus
-                useTranscoded -> originalFocus
-                else -> retryFocus
-            }
-            runCatching { target.requestFocus() }
+            runCatching { retryFocus.requestFocus() }
         }
     }
 
@@ -1179,40 +1216,68 @@ fun PlayerScreen(
                     modifier = Modifier.padding(top = 10.dp)
                 )
                 Text(
-                    "Tap Retry to resume from where it stopped. If it still fails, this format likely needs a compatible H.264/AAC MP4 copy.",
+                    "Tap Retry to resume from where it stopped. If it still fails, you can convert to H.264/AAC or open in an external player.",
                     color = Color(0xFFB3B3B3), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 6.dp)
                 )
-                Button(
-                    onClick = {
-                        playbackError = ""
-                        autoRetryCount = 0
-                        pendingSeekMs = lastPositionMs
-                        runCatching {
-                            currentMediaItem?.let { player.setMediaItem(it) }
-                            player.prepare()
-                            player.playWhenReady = true
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(top = 12.dp)
+                ) {
+                    // ▶︎ Retry direct
+                    Button(
+                        onClick = {
+                            playbackError = ""
+                            autoRetryCount = 0
+                            pendingSeekMs = lastPositionMs
+                            runCatching {
+                                player.setMediaItem(currentMediaItem!!)
+                                player.prepare()
+                                player.playWhenReady = true
+                            }
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
+                        modifier = Modifier.padding(top = 16.dp).focusRequester(retryFocus).tvActivate {
+                            playbackError = ""
+                            autoRetryCount = 0
+                            pendingSeekMs = lastPositionMs
+                            runCatching {
+                                player.setMediaItem(currentMediaItem!!)
+                                player.prepare()
+                                player.playWhenReady = true
+                            }
                         }
-                    },
-                    shape = RoundedCornerShape(8),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
-                    modifier = Modifier.padding(top = 16.dp).focusRequester(retryFocus).tvActivate {
-                        playbackError = ""
-                        autoRetryCount = 0
-                        pendingSeekMs = lastPositionMs
-                        runCatching {
-                            currentMediaItem?.let { player.setMediaItem(it) }
-                            player.prepare()
-                            player.playWhenReady = true
+                    ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+                    // 🔧 Convert & play compatible copy
+                    Button(
+                        onClick = {
+                            playbackError = ""
+                            convertRequested = true
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2196F3), contentColor = Color.White),
+                        modifier = Modifier.focusRequester(convertFocus).tvActivate {
+                            playbackError = ""
+                            convertRequested = true
                         }
-                    }
-                ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-                if (playbackError.isNotEmpty()) {
-                    Text(
-                        "If this format is unsupported, make a compatible H.264/AAC MP4 copy in the same folder and play that copy.",
-                        color = Color(0xFFB3B3B3), fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 12.dp)
-                    )
+                    ) { Text("🔧  Convert & play H.264", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+                    // ▶︎ Open in external player (VLC / MX Player)
+                    Button(
+                        onClick = {
+                            playbackError = ""
+                            externalPlayerRequested = true
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9C27B0), contentColor = Color.White),
+                        modifier = Modifier.focusRequester(externalFocus).tvActivate {
+                            playbackError = ""
+                            externalPlayerRequested = true
+                        }
+                    ) { Text("📱  Open in VLC/MX Player", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }
