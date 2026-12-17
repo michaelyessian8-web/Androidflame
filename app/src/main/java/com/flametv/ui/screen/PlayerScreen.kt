@@ -703,7 +703,7 @@ fun PlayerScreen(
                 hint = "Could not start conversion script."
             }
             // Check after conversion
-            val delayJob = kotlinx.coroutines.launch {
+            val delayJob = launch {
                 kotlinx.coroutines.delay(8_000)
                 val baseName = item.fileName.substringBeforeLast(".")
                 val tmp = File("/storage/emulated/0/FlameTV/${baseName}.compatible.mp4")
@@ -730,8 +730,6 @@ fun PlayerScreen(
                 context.startActivity(intent)
             } catch (e: ActivityNotFoundException) {
                 hint = "No video player installed on this device."
-                kotlinx.coroutines.delay(2_000)
-                hint = ""
             }
         }
     }
