@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    name: Assemble debug APK
+    name: Build release APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 

@@ -832,6 +832,7 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             if audio_indexes or not streams:
                 cmd += [
                     "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000",
+                    "-af", "aresample=async=1:first_pts=0",
                 ]
                 for pos, lang in enumerate(audio_langs):
                     if lang:

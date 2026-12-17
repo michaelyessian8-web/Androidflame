@@ -1002,7 +1002,8 @@ fun PlayerScreen(
                 } else when (event.key) {
                     Key.DirectionLeft -> {
                         if (useTranscoded) {
-                            val target = (lastPositionMs - 10_000L).coerceAtLeast(0L)
+                            val currentAbs = if (player.currentPosition > 0) transcodeStartMs + player.currentPosition else lastPositionMs
+                            val target = (currentAbs - 10_000L).coerceAtLeast(0L)
                             lastPositionMs = target
                             transcodeStartMs = target
                             hint = "-10s"
@@ -1013,8 +1014,8 @@ fun PlayerScreen(
                     }
                     Key.DirectionRight -> {
                         if (useTranscoded) {
-                            val base = if (player.currentPosition > 0) player.currentPosition else lastPositionMs
-                            val target = (base + 10_000L).coerceAtLeast(0L)
+                            val currentAbs = if (player.currentPosition > 0) transcodeStartMs + player.currentPosition else lastPositionMs
+                            val target = (currentAbs + 10_000L).coerceAtLeast(0L)
                             lastPositionMs = target
                             transcodeStartMs = target
                             hint = "+10s"
