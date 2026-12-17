@@ -293,22 +293,74 @@ private fun friendlyPlayerError(error: PlaybackException): String {
  * and this always returns null (server playback as before).
  */
 private fun localLibraryFile(url: String, fileName: String): File? {
-    val root = File("/storage/emulated/0/FlameTV")
-    val rootPath = root.canonicalPath + File.separator
+    val roots = listOf(File("/storage/emulated/0/FlameTV"), File("/sdcard/FlameTV"))
     val rel = runCatching {
         URLDecoder.decode(Uri.parse(url).path.orEmpty().trimStart('/'), "UTF-8")
     }.getOrDefault("")
     val names = LinkedHashSet<String>()
-    if (rel.isNotBlank()) names += rel
     if (fileName.isNotBlank()) names += fileName
-    for (name in names) {
-        for (candidate in listOf(File(root, name), File(root, name.substringAfterLast('/')))) {
-            val path = candidate.canonicalPath
-            if (path.startsWith(rootPath) && candidate.isFile && candidate.length() > 0) {
-                return candidate
+    if (rel.isNotBlank()) {
+        names += rel
+        names += rel.substringAfterLast('/')
+    }
+
+    fun resolveInRoot(rootFile: File, name: String): File? {
+        val clean = name.trim().trimStart('/')
+        if (clean.isBlank()) return null
+        for (candidate in listOf(File(rootFile, clean), File(rootFile, clean.substringAfterLast('/')))) {
+            val c = runCatching { candidate.canonicalFile }.getOrNull() ?: continue
+            val rootPath = rootFile.path + File.separator
+            if (c.path.startsWith(rootPath) && c.isFile && c.length() > 0) return c
+        }
+        return null
+    }
+
+    // Prefer a pre-converted compatible copy when present (same folder).
+    for (root in roots) {
+        val rootFile = runCatching { root.canonicalFile }.getOrNull() ?: continue
+        val rootPath = rootFile.path + File.separator
+        for (name in names) {
+            val clean = name.trim().trimStart('/')
+            if (clean.isBlank()) continue
+            val base = clean.substringAfterLast('/').substringBeforeLast('.', clean.substringAfterLast('/'))
+            val compat = "$base.compatible.mp4"
+            val hit = resolveInRoot(rootFile, compat)
+                ?: rootFile.listFiles()?.firstOrNull {
+                    it.isFile && it.length() > 0 && it.name.equals(compat, ignoreCase = true)
+                }
+            if (hit != null) {
+                val c = runCatching { hit.canonicalFile }.getOrNull() ?: hit
+                if (c.path.startsWith(rootPath)) return c
             }
         }
     }
+
+    for (root in roots) {
+        val rootFile = runCatching { root.canonicalFile }.getOrNull() ?: continue
+        val rootPath = rootFile.path + File.separator
+        for (name in names) {
+            val hit = resolveInRoot(rootFile, name)
+            if (hit != null) return hit
+        }
+        // Last resort: case-insensitive basename match in root (handles
+        // URL/name mismatches from different server encodings).
+        val base = (fileName.ifBlank { rel.substringAfterLast('/') }).trim()
+        if (base.isNotBlank()) {
+            val match = rootFile.listFiles()?.firstOrNull {
+                it.isFile && it.length() > 0 && it.name.equals(base, ignoreCase = true)
+            }
+            if (match != null) {
+                val c = runCatching { match.canonicalFile }.getOrNull() ?: match
+                if (c.path.startsWith(rootPath)) return c
+            }
+        }
+    }
+    // Absolute file:// or plain path already pointing at an existing file.
+    val direct = runCatching {
+        val p = Uri.parse(url).path?.takeIf { url.startsWith("file://") }
+        if (p != null) File(p) else null
+    }.getOrNull()
+    if (direct != null && direct.isFile && direct.length() > 0) return direct
     return null
 }
 
@@ -403,6 +455,10 @@ fun PlayerScreen(
     // offset is baked into the transcode request instead of a seek.
     var useTranscoded by remember(item.id) { mutableStateOf(false) }
     var codecError by remember(item.id) { mutableStateOf(false) }
+    // Transcode start offset (ms). For transcoded streams, seeking means
+    // restarting ffmpeg from a new offset because the live transcode has
+    // no seekable timeline.
+    var transcodeStartMs by remember(item.id, startFromBeginning) { mutableLongStateOf(initialResumeMs) }
     // One-shot audio-decoder probe: on a decoder error (often the forced
     // English track is DTS/TrueHD this device cannot decode) retry once
     // with audio disabled. If that reaches READY the video codec is fine
@@ -416,7 +472,7 @@ fun PlayerScreen(
     val effectiveResumeMs = if (useTranscoded) 0L else initialResumeMs
     val isTelevisionDevice = remember(context) { DeviceRole.isTelevision(context) }
     val transcodeMaxWidth = if (isTelevisionDevice) 1920 else 1280
-    val streamUrl = remember(item.url, useTranscoded, initialResumeMs, transcodeMaxWidth) {
+    val streamUrl = remember(item.url, useTranscoded, transcodeStartMs, transcodeMaxWidth) {
         if (!useTranscoded) {
             // Offline-first on the phone: a downloaded torrent file in
             // the local library folder plays directly from storage.
@@ -424,7 +480,7 @@ fun PlayerScreen(
             localLibraryFile(item.url, item.fileName)
                 ?.let { Uri.fromFile(it).toString() } ?: item.url
         } else {
-            compatibleStreamUrl(item.url, initialResumeMs, transcodeMaxWidth)
+            compatibleStreamUrl(item.url, transcodeStartMs, transcodeMaxWidth)
         }
     }
     val containerFocus = remember { FocusRequester() }
@@ -522,7 +578,7 @@ fun PlayerScreen(
         showLevel("Brightness", b)
     }
 
-    val player = remember(item.id, item.url, settings.username, startFromBeginning, useTranscoded) {
+    val player = remember(item.id, streamUrl, settings.username, startFromBeginning, useTranscoded) {
         val httpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             // Transcoding startup (decode + first GOP encode) can be slow
