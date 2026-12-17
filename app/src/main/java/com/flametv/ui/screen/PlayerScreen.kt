@@ -695,16 +695,16 @@ fun PlayerScreen(
     LaunchedEffect(Unit) { runCatching { containerFocus.requestFocus() } }
     LaunchedEffect(convertRequested) {
         if (convertRequested) {
-            // Trigger the conversion script in background
             val script = "/data/data/com.termux/files/home/flametv/server-tools/convert_incompatible_videos.sh"
-            try {
-                Runtime.getRuntime().exec(arrayOf("bash", script, "/storage/emulated/0/FlameTV"))
-            } catch (e: Exception) {
-                hint = "Could not start conversion script."
-            }
-            // Check after conversion
-            val delayJob = launch {
-                kotlinx.coroutines.delay(8_000)
+            // Trigger the conversion script in background via a plain thread
+            Thread {
+                try {
+                    Runtime.getRuntime().exec(arrayOf("bash", script, "/storage/emulated/0/FlameTV"))
+                } catch (e: Exception) {
+                    hint = "Could not start conversion script."
+                }
+                // Check after conversion
+                Thread.sleep(8_000)
                 val baseName = item.fileName.substringBeforeLast(".")
                 val tmp = File("/storage/emulated/0/FlameTV/${baseName}.compatible.mp4")
                 if (tmp.exists() && tmp.isFile) {
@@ -714,9 +714,9 @@ fun PlayerScreen(
                     hint = "Conversion timed-out or failed. Try external player."
                 }
                 // Clear hint after a pause
-                kotlinx.coroutines.delay(3_000)
+                Thread.sleep(3_000)
                 hint = ""
-            }
+            }.start()
         }
     }
     LaunchedEffect(externalPlayerRequested) {
