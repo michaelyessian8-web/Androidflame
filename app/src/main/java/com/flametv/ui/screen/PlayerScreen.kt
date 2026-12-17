@@ -82,6 +82,7 @@ import com.flametv.server.AppNet
 import okhttp3.OkHttpClient
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -696,9 +697,13 @@ fun PlayerScreen(
         if (convertRequested) {
             // Trigger the conversion script in background
             val script = "/data/data/com.termux/files/home/flametv/server-tools/convert_incompatible_videos.sh"
-            val proc = Runtime.getRuntime().exec(arrayOf("bash", script, "/storage/emulated/0/FlameTV"))
+            try {
+                Runtime.getRuntime().exec(arrayOf("bash", script, "/storage/emulated/0/FlameTV"))
+            } catch (e: Exception) {
+                hint = "Could not start conversion script."
+            }
             // Check after conversion
-            LaunchedEffect(Unit) {
+            val delayJob = kotlinx.coroutines.launch {
                 kotlinx.coroutines.delay(8_000)
                 val baseName = item.fileName.substringBeforeLast(".")
                 val tmp = File("/storage/emulated/0/FlameTV/${baseName}.compatible.mp4")
@@ -709,10 +714,8 @@ fun PlayerScreen(
                     hint = "Conversion timed-out or failed. Try external player."
                 }
                 // Clear hint after a pause
-                LaunchedEffect(hint) {
-                    kotlinx.coroutines.delay(3_000)
-                    hint = ""
-                }
+                kotlinx.coroutines.delay(3_000)
+                hint = ""
             }
         }
     }
@@ -727,10 +730,8 @@ fun PlayerScreen(
                 context.startActivity(intent)
             } catch (e: ActivityNotFoundException) {
                 hint = "No video player installed on this device."
-                LaunchedEffect(hint) {
-                    kotlinx.coroutines.delay(2_000)
-                    hint = ""
-                }
+                kotlinx.coroutines.delay(2_000)
+                hint = ""
             }
         }
     }
