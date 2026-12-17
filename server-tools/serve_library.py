@@ -799,7 +799,10 @@ class RangeRequestHandler(SimpleHTTPRequestHandler):
             # genpts: synthesise timestamps where the container lacks
             # them (some MKV audio starts without PTS) - keeps audio
             # and video locked instead of drifting apart.
-            cmd += ["-fflags", "+genpts", "-i", path]
+            # discardcorrupt/ignore_err: skip damaged frames instead of
+            # emitting ghost/gray frames at scene boundaries.
+            cmd += ["-fflags", "+genpts+discardcorrupt+sortdts", "-err_detect", "ignore_err", "-i", path]
+            cmd += ["-max_muxing_queue_size", "1024", "-vsync", "0"]
             cmd += maps
             cmd += [
                 "-vf",

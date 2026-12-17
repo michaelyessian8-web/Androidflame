@@ -722,17 +722,10 @@ fun PlayerScreen(
                     if (group.type == C.TRACK_TYPE_VIDEO && sourceVideoMime.isBlank()) {
                         val vfmt = group.getTrackFormat(0)
                         sourceVideoMime = vfmt.sampleMimeType.orEmpty()
-                        // Proactive convert: DV/AV1/VP9/Main10/4K-HEVC
-                        // switches to the server transcode now, before
-                        // the decoder gets a chance to fail. Evaluated
-                        // once per item (sourceVideoMime guard), so a
-                        // manual "play original" choice is never undone.
-                        if (!useTranscoded && !audioProbePending && !playbackReachedReady &&
-                            shouldProactivelyTranscode(vfmt, item.fileName, item.url)
-                        ) {
-                            useTranscoded = true
-                            hint = "Re-encoding a compatible stream…"
-                        }
+                        // No proactive transcode: the server transcode (?tr=1) is
+                        // live/no-seek and breaks fast-forward. Play directly like
+                        // a normal file player; onPlayerError falls back to
+                        // transcode only on a real decoder failure before READY.
                     }
                     if (group.type != C.TRACK_TYPE_AUDIO) continue
                     for (i in 0 until group.length) {
@@ -773,22 +766,24 @@ fun PlayerScreen(
                     playbackError = ""
                     codecError = false
                     // Silent-audio probe reached READY: video decodes fine,
-                    // only the audio codec is unsupported. Switch to the
-                    // transcoded stream (AAC) for sound instead of staying
-                    // muted. Guarded to the direct (non-transcoded) player.
+                    // only the audio codec is unsupported. Ask before switching
+                    // to transcode (transcode is live/no-seek).
                     if (audioProbePending && !useTranscoded) {
                         audioProbePending = false
-                        useTranscoded = true
-                        hint = "Sound format unsupported — re-encoding compatible audio…"
+                        codecError = true
+                        playbackError = "Video plays, but this audio format isn't supported on this device. Play a compatible (transcoded) stream for sound? (Seek may be limited.)"
+                        player.pause()
                         return
                     }
                     // Recovery seek: after an auto-retry or manual Retry we
                     // re-prepared from scratch; jump back to where playback
-                    // died instead of restarting the title.
+                    // died instead of restarting the title. For live transcode
+                    // streams (no seekable timeline) the offset is baked into
+                    // transcodeStartMs, so do not seek again here.
                     if (pendingSeekMs > 0) {
                         val target = pendingSeekMs
                         pendingSeekMs = 0
-                        if (player.duration <= 0 || target < player.duration) {
+                        if (!useTranscoded && (player.duration <= 0 || target < player.duration)) {
                             player.seekTo(target)
                         }
                     }
@@ -796,13 +791,14 @@ fun PlayerScreen(
                         resumeSeekDone = true
                         // Guard against a stale saved position past the
                         // (possibly re-downloaded) file's real duration.
-                        if (player.duration <= 0 || effectiveResumeMs < player.duration) {
+                        if (!useTranscoded && (player.duration <= 0 || effectiveResumeMs < player.duration)) {
                             player.seekTo(effectiveResumeMs)
                         }
                     }
                     // Auto-skip opening credits/recap for TV episodes when
                     // enabled - only when playback starts near the top of
                     // the episode, never when resuming mid-episode.
+                    // On transcode (no seek) restart from the skip offset.
                     if (!autoSkipDone && settings.autoSkipOpening && item.isTv) {
                         autoSkipDone = true
                         val resume = if (resumeSeekDone) effectiveResumeMs else 0L
@@ -810,8 +806,13 @@ fun PlayerScreen(
                             val dur = player.duration
                             val target = maxOf(resume, INTRO_MIN_SKIP_MS)
                             if (target > resume && (dur <= 0 || target < dur)) {
-                                player.seekTo(target)
-                                hint = "Skipping opening credits…"
+                                if (useTranscoded) {
+                                    transcodeStartMs = target
+                                    hint = "Skipping opening credits…"
+                                } else {
+                                    player.seekTo(target)
+                                    hint = "Skipping opening credits…"
+                                }
                             }
                         }
                     }
@@ -824,19 +825,13 @@ fun PlayerScreen(
                 // or manual) resumes from the same spot.
                 val pos = player.currentPosition.takeIf { it > 0 } ?: lastPositionMs
                 if (pos > 0) lastPositionMs = pos
-                // Auto-switch to the server-transcoded (?tr=1) stream only for
-                // files that are actually an unsupported codec on this device
-                // (HEVC 10-bit/AV1/VP9 by stream MIME or filename) AND the error
-                // is a decoder failure AND playback never started. This prevents
-                // plain H.264 (e.g. Wildwood) from being forced into the no-seek
-                // live transcode stream on a transient glitch, which caused
-                // freezing/restart. Manual "Play compatible stream" remains on
-                // the error panel for genuine unsupported-codec failures.
+                // Decoder failure on the original stream: offer transcode but
+                // DO NOT auto-switch. Auto-transcoding breaks seek/fast-forward
+                // (live no-seek stream) and can surprise users. Ask first via the
+                // on-screen button.
                 if (shouldAutoTranscode(error, item.fileName, item.url, sourceVideoMime, playbackReachedReady) && !useTranscoded) {
                     codecError = true
-                    useTranscoded = true
-                    playbackError = ""
-                    hint = "Re-encoding a compatible stream…"
+                    playbackError = "This device can't decode this format directly. Play a compatible (transcoded) stream instead? (Fast-forward/rewind may be limited in transcode mode.)"
                     return
                 }
                 // Auto-fix transport/parser hiccups: re-prepare the same
@@ -912,11 +907,13 @@ fun PlayerScreen(
     }
 
     // Auto-save progress every 10 seconds while playing.
-    LaunchedEffect(player) {
+    LaunchedEffect(player, useTranscoded, transcodeStartMs) {
         while (true) {
             kotlinx.coroutines.delay(10_000)
             if (!transient && player.isPlaying && player.duration > 0) {
-                viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+                val pos = if (useTranscoded) transcodeStartMs + player.currentPosition else player.currentPosition
+                val dur = if (useTranscoded) 0L else player.duration
+                viewModel.saveProgress(item.id, pos, dur)
             }
         }
     }
@@ -924,11 +921,11 @@ fun PlayerScreen(
     // Sample the playhead every 2s so auto-recovery resumes from the
     // exact spot playback died at; ~10s of healthy playback resets the
     // auto-retry budget for the next hiccup.
-    LaunchedEffect(player) {
+    LaunchedEffect(player, useTranscoded, transcodeStartMs) {
         while (true) {
             kotlinx.coroutines.delay(2_000)
             if (player.isPlaying && player.currentPosition > 0) {
-                lastPositionMs = player.currentPosition
+                lastPositionMs = if (useTranscoded) transcodeStartMs + player.currentPosition else player.currentPosition
                 if (++healthyTicks >= 5) {
                     healthyTicks = 0
                     autoRetryCount = 0
@@ -1004,10 +1001,27 @@ fun PlayerScreen(
                     false
                 } else when (event.key) {
                     Key.DirectionLeft -> {
-                        player.seekBack(); hint = "-10s"; true
+                        if (useTranscoded) {
+                            val target = (lastPositionMs - 10_000L).coerceAtLeast(0L)
+                            lastPositionMs = target
+                            transcodeStartMs = target
+                            hint = "-10s"
+                        } else {
+                            player.seekBack(); hint = "-10s"
+                        }
+                        true
                     }
                     Key.DirectionRight -> {
-                        player.seekForward(); hint = "+10s"; true
+                        if (useTranscoded) {
+                            val base = if (player.currentPosition > 0) player.currentPosition else lastPositionMs
+                            val target = (base + 10_000L).coerceAtLeast(0L)
+                            lastPositionMs = target
+                            transcodeStartMs = target
+                            hint = "+10s"
+                        } else {
+                            player.seekForward(); hint = "+10s"
+                        }
+                        true
                     }
                     Key.DirectionUp -> {
                         // Audio language dropdown (cycling never worked
@@ -1231,12 +1245,13 @@ fun PlayerScreen(
                     Text(
                         "This device's video decoder can't play this file's codec. " +
                             "The compatible stream re-encodes it on the phone server as H.264 " +
-                            "(scaled to fit this device, no seeking).",
+                            "(scaled to fit this device). Seeking/fast-forward works by restarting from the chosen position.",
                         color = Color(0xFFB3B3B3), fontSize = 13.sp,
                         modifier = Modifier.padding(top = 12.dp)
                     )
                     Button(
                         onClick = {
+                            transcodeStartMs = lastPositionMs
                             useTranscoded = true
                             codecError = false
                             playbackError = ""
@@ -1244,6 +1259,7 @@ fun PlayerScreen(
                         shape = RoundedCornerShape(8),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                         modifier = Modifier.padding(top = 12.dp).focusRequester(transcodeFocus).tvActivate {
+                            transcodeStartMs = lastPositionMs
                             useTranscoded = true
                             codecError = false
                             playbackError = ""
