@@ -765,16 +765,7 @@ fun PlayerScreen(
                     playbackReachedReady = true
                     playbackError = ""
                     codecError = false
-                    // Silent-audio probe reached READY: video decodes fine,
-                    // only the audio codec is unsupported. Ask before switching
-                    // to transcode (transcode is live/no-seek).
-                    if (audioProbePending && !useTranscoded) {
-                        audioProbePending = false
-                        codecError = true
-                        playbackError = "Video plays, but this audio format isn't supported on this device. Play a compatible (transcoded) stream for sound? (Seek may be limited.)"
-                        player.pause()
-                        return
-                    }
+                    // No auto/probe transcode switches; behave like a normal player.
                     // Recovery seek: after an auto-retry or manual Retry we
                     // re-prepared from scratch; jump back to where playback
                     // died instead of restarting the title. For live transcode
@@ -825,13 +816,10 @@ fun PlayerScreen(
                 // or manual) resumes from the same spot.
                 val pos = player.currentPosition.takeIf { it > 0 } ?: lastPositionMs
                 if (pos > 0) lastPositionMs = pos
-                // Decoder failure on the original stream: offer transcode but
-                // DO NOT auto-switch. Auto-transcoding breaks seek/fast-forward
-                // (live no-seek stream) and can surprise users. Ask first via the
-                // on-screen button.
-                if (shouldAutoTranscode(error, item.fileName, item.url, sourceVideoMime, playbackReachedReady) && !useTranscoded) {
-                    codecError = true
-                    playbackError = "This device can't decode this format directly. Play a compatible (transcoded) stream instead? (Fast-forward/rewind may be limited in transcode mode.)"
+                // No auto-transcode. If codec is unsupported, show a clear error.
+                if (isCodecError(error) && !useTranscoded) {
+                    codecError = false
+                    playbackError = "This format isn't supported on this device. Convert it to a compatible H.264/AAC MP4 copy (same folder) and play that."
                     return
                 }
                 // Auto-fix transport/parser hiccups: re-prepare the same
@@ -851,46 +839,10 @@ fun PlayerScreen(
                     }
                     return
                 }
-                // Audio-decoder probe (once): most "can't decode anything"
-                // failures that survive READY are an unsupported audio codec
-                // (DTS/TrueHD/EAC3 on the forced-English track) killing the
-                // whole player. Retry without audio; reaching READY flips to
-                // the transcoded stream in the listener above, failing again
-                // falls through to the panel. Video-codec failures land here
-                // too and simply fail the probe, then show the panel.
-                if (error.errorCode in 3001..3004 && !useTranscoded && !audioProbeDone) {
-                    audioProbeDone = true
-                    audioProbePending = true
-                    playbackError = ""
-                    hint = "Sound format unsupported by this device — retrying…"
-                    runCatching {
-                        player.trackSelectionParameters = TrackSelectionParameters
-                            .Builder(context)
-                            .setPreferredAudioLanguage("en")
-                            .setPreferredTextLanguage("en")
-                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-                            .build()
-                        currentMediaItem?.let { player.setMediaItem(it) }
-                        player.prepare()
-                        player.playWhenReady = true
-                    }
-                    return
-                }
-                // Probe didn't reach READY: cancel any pending flip so a
-                // later manual Retry/original choice can't bounce the
-                // player back into the transcoded stream unexpectedly.
-                audioProbePending = false
                 // Retries exhausted (or not retryable): show a classified,
                 // actionable message instead of a raw exception string.
                 playbackError = friendlyPlayerError(error)
-                // Offer the manual compatible stream on ANY decoder error,
-                // including after READY (e.g. an audio codec that only fails
-                // when its track is actually selected): the button is manual,
-                // so showing it can never force a transcode unasked, and
-                // hiding it after READY left users with a dead panel and no
-                // way forward.
-                codecError = !useTranscoded &&
-                    (error.errorCode in 3001..3004 || isCodecError(error))
+                codecError = false
             }
         }
         player.addListener(listener)
@@ -1214,7 +1166,7 @@ fun PlayerScreen(
                     modifier = Modifier.padding(top = 10.dp)
                 )
                 Text(
-                    "Tap Retry to resume from where it stopped.",
+                    "Tap Retry to resume from where it stopped. If it still fails, this format likely needs a compatible H.264/AAC MP4 copy.",
                     color = Color(0xFFB3B3B3), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 6.dp)
                 )
@@ -1242,53 +1194,12 @@ fun PlayerScreen(
                         }
                     }
                 ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-                if (codecError && !useTranscoded) {
+                if (playbackError.isNotEmpty()) {
                     Text(
-                        "This device's video decoder can't play this file's codec. " +
-                            "The compatible stream re-encodes it on the phone server as H.264 " +
-                            "(scaled to fit this device). Seeking/fast-forward works by restarting from the chosen position.",
+                        "If this format is unsupported, make a compatible H.264/AAC MP4 copy in the same folder and play that copy.",
                         color = Color(0xFFB3B3B3), fontSize = 13.sp,
                         modifier = Modifier.padding(top = 12.dp)
                     )
-                    Button(
-                        onClick = {
-                            transcodeStartMs = lastPositionMs
-                            useTranscoded = true
-                            codecError = false
-                            playbackError = ""
-                        },
-                        shape = RoundedCornerShape(8),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                        modifier = Modifier.padding(top = 12.dp).focusRequester(transcodeFocus).tvActivate {
-                            transcodeStartMs = lastPositionMs
-                            useTranscoded = true
-                            codecError = false
-                            playbackError = ""
-                        }
-                    ) { Text("▶  Play compatible stream", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-                }
-                if (useTranscoded) {
-                    Text(
-                        "The compatible stream failed too (server transcoding may be unavailable).",
-                        color = Color(0xFFB3B3B3), fontSize = 13.sp,
-                        modifier = Modifier.padding(top = 12.dp)
-                    )
-                    Button(
-                        onClick = {
-                            useTranscoded = false
-                            codecError = false
-                            playbackError = ""
-                            pendingSeekMs = lastPositionMs
-                        },
-                        shape = RoundedCornerShape(8),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
-                        modifier = Modifier.padding(top = 12.dp).focusRequester(originalFocus).tvActivate {
-                            useTranscoded = false
-                            codecError = false
-                            playbackError = ""
-                            pendingSeekMs = lastPositionMs
-                        }
-                    ) { Text("▶  Play original stream", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }
