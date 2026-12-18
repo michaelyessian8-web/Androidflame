@@ -155,7 +155,7 @@ class VlcPlaybackSession(
             Log.d(TAG, "Prepared media: $mediaUrl")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to prepare VLC media: $mediaUrl", e)
-            onError?.("Could not prepare video: ${e.message}")
+            onError?.invoke("Could not prepare video: ${e.message}")
             release()
             throw e
         }
@@ -203,13 +203,9 @@ class VlcPlaybackSession(
 
     /** Select audio track by [index]. */
     fun setAudioTrack(index: Int) {
-        val result = mediaPlayer?.setAudioTrack(index) ?: -1
-        if (result >= 0) {
-            Log.d(TAG, "Set audio track to $index")
-            enumerateTracks()
-        } else {
-            Log.w(TAG, "Failed to set audio track to $index (result=$result)")
-        }
+        val ok = mediaPlayer?.setAudioTrack(index)
+        Log.d(TAG, "Set audio track to $index result=$ok")
+        enumerateTracks()
     }
 
     /** Get current subtitle track index, or -1 if none. */
@@ -219,13 +215,9 @@ class VlcPlaybackSession(
 
     /** Select subtitle track by [index]. */
     fun setSubtitleTrack(index: Int) {
-        val result = mediaPlayer?.setSpuTrack(index) ?: -1
-        if (result >= 0) {
-            Log.d(TAG, "Set subtitle track to $index")
-            enumerateTracks()
-        } else {
-            Log.w(TAG, "Failed to set subtitle track to $index (result=$result)")
-        }
+        val ok = mediaPlayer?.setSpuTrack(index)
+        Log.d(TAG, "Set subtitle track to $index result=$ok")
+        enumerateTracks()
     }
 
     /** Enumerate available audio and subtitle tracks and fire the callback. */

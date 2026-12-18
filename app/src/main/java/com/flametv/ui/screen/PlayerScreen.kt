@@ -298,6 +298,7 @@ fun PlayerScreen(
     val vlcTextureView = remember { TextureView(context) }
     var vlcSession by remember(item.id) { mutableStateOf<VlcPlaybackSession?>(null) }
     val instanceToken = remember { Any() }
+    var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
 
     // Stream URL: offline-first on the phone, falls back to server URL on TVs.
     val streamUrl = remember(item.url, item.fileName) {
@@ -404,8 +405,6 @@ fun PlayerScreen(
         }
     }
 
-    // Audio-language dropdown: options rebuilt from onTracksChanged.
-    var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
 
     // Container focus for initial focus
     val containerFocus = remember { FocusRequester() }
