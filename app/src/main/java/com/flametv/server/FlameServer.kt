@@ -69,7 +69,7 @@ object FlameServer {
      *  router the direct link is the only path, and the probe fails fast
      *  when it is down. */
     val PREWIRED_BASES: List<String> =
-        listOf(DIRECT_BASE, LAN_BASE, LOOPBACK_BASE)
+        listOf(DIRECT_BASE)
 
     /** http://<host>:8000 for a bare host/IP (IPv6 bracketed). */
     fun baseForHost(host: String): String {
