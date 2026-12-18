@@ -18,10 +18,10 @@ import org.videolan.libvlc.MediaPlayer.EventListener
  *   - Position seeking (left/right D-pad, seek bars)
  *   - Play / Pause
  *   - Audio track selection (via getAudioTracks/setAudioTrack)
-*   - Subtitle track selection (via getSpuTracks/setSpuTrack)
-*   - Duration / position reporting (via getLength/getTime)
-*   - Error events with actionable messages
-*   - Preparation from TextureView surface
+ *   - Subtitle track selection (via getSpuTracks/setSpuTrack)
+ *   - Duration / position reporting (via getLength/getTime)
+ *   - Error events with actionable messages
+ *   - Preparation from TextureView surface
 *
 * Usage:
 *   val session = VlcPlaybackSession(context, textureView)
@@ -61,12 +61,6 @@ class VlcPlaybackSession(
         "--codec=all",
         "--avcodec-hw", "auto",
         "--subtitle-forced-only", "no"
-    )
-
-    /** Track description for LibVLC audio/subtitle tracks. */
-    private data class TrackDesc(
-        val id: Int,
-        val name: String
     )
 
     // ---------- Public API ----------

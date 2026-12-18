@@ -14,7 +14,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -48,7 +47,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -109,20 +107,6 @@ private object ActiveVlcPlayerRegistry {
             current = null
             owner = null
         }
-    }
-}
-
-/** Human-readable failure text for the error panel. */
-private fun friendlyPlaybackError(error: String): String {
-    return when {
-        error.contains("error code 2001") -> "The server returned an error. Check that the phone library server is running, then tap Retry."
-        error.contains("error code 2002") || error.contains("error code 2003") -> "Couldn't reach the library server. Check the connection and that the server is running, then tap Retry — playback resumes where it stopped."
-        error.contains("error code 2004") -> "The server sent something unexpected instead of video. Tap Retry to try again."
-        error.contains("error code 1001") || error.contains("error code 1002") ||
-            error.contains("error code 1003") || error.contains("error code 1004") -> "The file couldn't be read. It may be incomplete or damaged — try re-downloading it, then tap Retry."
-        error.contains("error code 3001") || error.contains("error code 3002") ||
-            error.contains("error code 3003") || error.contains("error code 3004") -> "This device can't decode this video format. Tap Convert & play H.264 to re-encode it on disk, or open in an external player."
-        else -> "Playback failed. Tap Retry to resume where it stopped."
     }
 }
 
@@ -267,6 +251,10 @@ fun PlayerScreen(
     }
     var showNext by remember(item.id) { mutableStateOf(false) }
     var hint by remember { mutableStateOf("") }
+    // Last known playback position and auto-retry bookkeeping.
+    var lastPositionMs by remember(item.id) { mutableLongStateOf(0L) }
+    var healthyTicks by remember { mutableIntStateOf(0) }
+    var autoRetryCount by remember { mutableIntStateOf(0) }
     // User-requested on-demand conversion: triggers conversion to H.264/AAC copy
     // in the same folder (using server-tools/convert_incompatible_videos.sh)
     var convertRequested by remember(item.id) { mutableStateOf(false) }
@@ -288,10 +276,6 @@ fun PlayerScreen(
     }
     var gestureLabel by remember { mutableStateOf("") }
     var gestureFraction by remember { mutableFloatStateOf(-1f) }
-    var dragIsVolume by remember { mutableStateOf(true) }
-    var dragStartVolume by remember { mutableIntStateOf(0) }
-    var dragStartBrightness by remember { mutableFloatStateOf(0.5f) }
-    var dragAccum by remember { mutableFloatStateOf(0f) }
 
     DisposableEffect(activity) {
         val window = activity?.window
@@ -311,43 +295,12 @@ fun PlayerScreen(
         gestureFraction = fraction.coerceIn(0f, 1f)
     }
 
-    fun applyVolumeFraction(fraction: Float) {
-        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val f = fraction.coerceIn(0f, 1f)
-        audioManager.setStreamVolume(
-            AudioManager.STREAM_MUSIC,
-            (f * max).roundToInt().coerceIn(0, max), 0
-        )
-        showLevel("Volume", f)
-    }
-
     fun adjustVolume(steps: Int) {
         val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         val next = (cur + steps).coerceIn(0, max)
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
         showLevel("Volume", next.toFloat() / max)
-    }
-
-    fun currentBrightness(): Float {
-        val cur = activity?.window?.attributes?.screenBrightness ?: -1f
-        if (cur >= 0f) return cur.coerceIn(0.02f, 1f)
-        return try {
-            Settings.System.getInt(
-                context.contentResolver, Settings.System.SCREEN_BRIGHTNESS
-            ) / 255f
-        } catch (e: Exception) {
-            0.5f
-        }
-    }
-
-    fun applyBrightness(fraction: Float) {
-        val b = fraction.coerceIn(0.02f, 1f)
-        val window = activity?.window ?: return
-        val lp = window.attributes
-        lp.screenBrightness = b
-        window.attributes = lp
-        showLevel("Brightness", b)
     }
 
     // ---- VLC Playback Session ----
@@ -620,7 +573,6 @@ fun PlayerScreen(
                             },
             onClick = {
                                 vlcSession?.setAudioTrack(option.index)
-                                selectAudioTrack(option.index)
                                 showAudioMenu = false
                             }
                         )
@@ -776,11 +728,4 @@ fun PlayerScreen(
             }
         }
     }
-}
-
-/** Select flattened audio track [flatIndex] (dropdown choice). */
-private fun selectAudioTrack(flatIndex: Int, announce: Boolean = true) {
-    // Audio track selection handled via VlcPlaybackSession.setAudioTrack()
-    // when VLC is primary. This is kept for backward compatibility.
-    vlcSession?.setAudioTrack(flatIndex)
 }
