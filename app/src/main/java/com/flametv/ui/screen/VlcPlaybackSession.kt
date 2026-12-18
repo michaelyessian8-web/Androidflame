@@ -1,13 +1,13 @@
 package com.flametv.ui.screen
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import android.view.TextureView
 import org.videolan.libvlc.IVLCVout
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
-import org.videolan.libvlc.util.AndroidUtil
 
 /**
  * Thin wrapper around LibVLC for fallback playback of codecs ExoPlayer cannot
@@ -18,9 +18,6 @@ import org.videolan.libvlc.util.AndroidUtil
  *   session.prepare("http://.../video.mkv")
  *   session.play()
  *   // onStop / when leaving: session.release()
- *
- * All blocking LibVLC calls run on a background thread internally; this class
- * itself is not thread-safe, so call methods from the UI thread.
  */
 class VlcPlaybackSession(
     private val context: Context,
@@ -31,6 +28,7 @@ class VlcPlaybackSession(
     private var mediaPlayer: MediaPlayer? = null
     private var vout: IVLCVout? = null
     private var isPrepared = false
+    private var partiallyInitialized = false
 
     private val TAG = "VlcPlaybackSession"
 
@@ -44,15 +42,20 @@ class VlcPlaybackSession(
                 "--codec=all"
             )
             libVLC = LibVLC(context, options)
+            partiallyInitialized = true
             mediaPlayer = MediaPlayer(libVLC!!)
-            val media = Media(libVLC!!, AndroidUtil.LocationToUri(mediaUrl))
+
+            val media = Media(libVLC!!, Uri.parse(mediaUrl))
             mediaPlayer!!.media = media
             media.release()
 
-            // Attach the TextureView surface.
-            vout = mediaPlayer!!.vlcVout
-            vout!!.setVideoView(textureView)
-            vout!!.attachViews()
+            // Attach the TextureView surface via VLC video output.
+            val voutInstance = mediaPlayer!!.vlcVout
+            if (voutInstance != null) {
+                vout = voutInstance
+                vout!!.setVideoView(textureView)
+                vout!!.attachViews()
+            }
 
             isPrepared = true
             Log.d(TAG, "Prepared media: $mediaUrl")
@@ -98,7 +101,7 @@ class VlcPlaybackSession(
     }
 
     fun release() {
-        if (!isPrepared) return
+        if (!isPrepared && !partiallyInitialized) return
         mediaPlayer?.stop()
         vout?.detachViews()
         vout = null
@@ -107,6 +110,7 @@ class VlcPlaybackSession(
         libVLC?.release()
         libVLC = null
         isPrepared = false
+        partiallyInitialized = false
         Log.d(TAG, "Released")
     }
 }

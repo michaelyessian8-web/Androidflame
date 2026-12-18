@@ -317,6 +317,7 @@ fun PlayerScreen(
     // User-requested VLC fallback playback (in-app LibVLC decoder fallback)
     val vlcTextureViewHolder = remember { mutableStateOf<TextureView?>(null) }
     var vlcActive by remember(item.id) { mutableStateOf(false) }
+    var vlcSession by remember(item.id) { mutableStateOf<VlcPlaybackSession?>(null) }
 
     // Tracks whether auto-skip opening credits has run for this playback
     // session so it only seeks once, not on every state change.
@@ -697,14 +698,24 @@ fun PlayerScreen(
             }.start()
         }
     }
-    LaunchedEffect(vlcActive, vlcTextureViewHolder.value) {
+    // VLC fallback: create TextureView and prepare LibVLC when vlcActive becomes true
+    LaunchedEffect(vlcActive) {
         if (vlcActive && vlcTextureViewHolder.value == null) {
             vlcTextureViewHolder.value = TextureView(context)
         }
         if (vlcActive && vlcTextureViewHolder.value != null) {
             val session = VlcPlaybackSession(context, vlcTextureViewHolder.value!!)
+            vlcSession = session
             session.prepare(streamUrl)
             session.play()
+        }
+    }
+
+    // Release VLC session when vlcActive becomes false or screen is disposed
+    DisposableEffect(vlcActive) {
+        onDispose {
+            vlcSession?.release()
+            vlcSession = null
         }
     }
 
