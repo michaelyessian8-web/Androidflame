@@ -397,29 +397,10 @@ fun PlayerScreen(
     LaunchedEffect(vlcSession) {
         while (true) {
             kotlinx.coroutines.delay(10_000)
-            if (vlcSession?.isPlaying() == true && (vlcSession?.getDuration() ?: 0L) > 0L) {
-                viewModel.saveProgress(item.id, vlcSession?.getCurrentPosition(), vlcSession?.getDuration())
+            val sessionNow = vlcSession
+            if (sessionNow?.isPlaying() == true && sessionNow.getDuration() > 0L) {
+                viewModel.saveProgress(item.id, sessionNow.getCurrentPosition(), sessionNow.getDuration())
             }
-        }
-    }
-
-    // Show the Up Next card as the closing credits start (last ~2 min),
-    // instead of waiting for playback to fully end.
-    LaunchedEffect(vlcSession) {
-        while (true) {
-            kotlinx.coroutines.delay(5_000)
-            if (nextEpisode != null && (vlcSession?.getDuration() ?: 0L) > 0L && !showNext) {
-                val dur = vlcSession?.getDuration() ?: 0L
-                val remaining = dur - (vlcSession?.getCurrentPosition() ?: 0L)
-                if (remaining in 0..CREDITS_WINDOW_MS) showNext = true
-            }
-        }
-    }
-
-    // When the error panel appears, move remote focus onto its buttons.
-    LaunchedEffect(playbackError) {
-        if (playbackError.isNotBlank()) {
-            runCatching { retryFocus.requestFocus() }
         }
     }
 
@@ -432,6 +413,26 @@ fun PlayerScreen(
     val retryFocus = remember { FocusRequester() }
     val convertFocus = remember { FocusRequester() }
     val externalFocus = remember { FocusRequester() }
+
+    // Show the Up Next card as the closing credits start (last ~2 min),
+    // instead of waiting for playback to fully end.
+    LaunchedEffect(vlcSession) {
+        while (true) {
+            kotlinx.coroutines.delay(5_000)
+            val dur = vlcSession?.getDuration() ?: 0L
+            if (nextEpisode != null && dur > 0L && !showNext) {
+                val remaining = dur - (vlcSession?.getCurrentPosition() ?: 0L)
+                if (remaining in 0..CREDITS_WINDOW_MS) showNext = true
+            }
+        }
+    }
+
+    // When the error panel appears, move remote focus onto its buttons.
+    LaunchedEffect(playbackError) {
+        if (playbackError.isNotBlank()) {
+            runCatching { retryFocus.requestFocus() }
+        }
+    }
 
     // Key event handling for D-pad/remote navigation
     Box(

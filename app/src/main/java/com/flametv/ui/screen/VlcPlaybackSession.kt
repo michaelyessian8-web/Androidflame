@@ -70,7 +70,7 @@ class VlcPlaybackSession(
         release()
         try {
             currentUrl = mediaUrl
-            libVLC = LibVLC(context, defaultOptions.toMutableList())
+            libVLC = LibVLC(context, ArrayList(defaultOptions))
             mediaPlayer = MediaPlayer(libVLC!!)
 
             val media = Media(libVLC!!, Uri.parse(mediaUrl))
@@ -86,7 +86,7 @@ class VlcPlaybackSession(
             }
 
             // Set up LibVLC MediaPlayer event listener
-            mediaPlayer!!.addEventListener(object : EventListener {
+            mediaPlayer!!.setEventListener(object : EventListener {
                 override fun onEvent(event: MediaPlayer.Event) {
                     // Handle state changes
                     when (event.type) {
@@ -203,26 +203,28 @@ class VlcPlaybackSession(
 
     /** Select audio track by [index]. */
     fun setAudioTrack(index: Int) {
-        if (mediaPlayer?.setAudioTrack(index) == true) {
+        val result = mediaPlayer?.setAudioTrack(index) ?: -1
+        if (result >= 0) {
             Log.d(TAG, "Set audio track to $index")
             enumerateTracks()
         } else {
-            Log.w(TAG, "Failed to set audio track to $index")
+            Log.w(TAG, "Failed to set audio track to $index (result=$result)")
         }
     }
 
     /** Get current subtitle track index, or -1 if none. */
     fun getCurrentSubtitleTrackIndex(): Int {
-        return mediaPlayer?.subtitleTrack ?: -1
+        return mediaPlayer?.spuTrack ?: -1
     }
 
     /** Select subtitle track by [index]. */
     fun setSubtitleTrack(index: Int) {
-        if (mediaPlayer?.setSpuTrack(index) == true) {
+        val result = mediaPlayer?.setSpuTrack(index) ?: -1
+        if (result >= 0) {
             Log.d(TAG, "Set subtitle track to $index")
             enumerateTracks()
         } else {
-            Log.w(TAG, "Failed to set subtitle track to $index")
+            Log.w(TAG, "Failed to set subtitle track to $index (result=$result)")
         }
     }
 
