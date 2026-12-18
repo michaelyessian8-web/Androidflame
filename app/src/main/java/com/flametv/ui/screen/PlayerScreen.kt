@@ -1,13 +1,13 @@
 package com.flametv.ui.screen
 
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
@@ -48,29 +48,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.C
-import androidx.media3.common.Format
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.TrackSelectionParameters
-import androidx.media3.common.Tracks
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
 import com.flametv.automation.DeviceRole
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
@@ -100,47 +82,47 @@ private const val INTRO_MIN_SKIP_MS = 90_000L
 /** Show the Up Next card this close to the end (closing credits). */
 private const val CREDITS_WINDOW_MS = 120_000L
 
-
 /**
- * Single-active-player registry: only one ExoPlayer may stream at a
+ * Single-active-player registry: only one VLC player may stream at a
  * time across the whole app. Claiming a slot releases the previous
  * player first, so opening a new title (or an Up Next episode) closes
  * the old stream — LAN sockets and player slots included —
  * instead of letting two instances overlap.
  */
-private object ActivePlayerRegistry {
-    @Volatile private var current: ExoPlayer? = null
+private object ActiveVlcPlayerRegistry {
+    @Volatile private var current: VlcPlaybackSession? = null
     @Volatile private var owner: Any? = null
 
     @Synchronized
-    fun claim(player: ExoPlayer, token: Any) {
+    fun claim(session: VlcPlaybackSession, token: Any) {
         val prev = current
-        if (prev != null && prev !== player && owner !== token) {
+        if (prev != null && prev !== session && owner !== token) {
             runCatching { prev.release() }
         }
-        current = player
+        current = session
         owner = token
     }
 
     @Synchronized
-    fun release(player: ExoPlayer, token: Any) {
-        if (current === player && owner === token) {
+    fun release(session: VlcPlaybackSession, token: Any) {
+        if (current === session && owner === token) {
             current = null
             owner = null
         }
     }
 }
 
-/** Human-readable failure text for the error panel, by Media3 errorCode. */
-private fun friendlyPlayerError(error: PlaybackException): String {
-    return when (error.errorCode) {
-        in 1001..1004 -> "The file couldn't be read. It may be incomplete or damaged — try re-downloading it, then tap Retry."
-        2001 -> "The server returned an error. Check that the phone library server is running, then tap Retry."
-        2002, 2003 -> "Couldn't reach the library server. Check the connection and that the server is running, then tap Retry — playback resumes where it stopped."
-        2004 -> "The server sent something unexpected instead of video. Tap Retry to try again."
-        in 3001..3004 -> "This device can't decode this video format. Tap Convert & play H.264 to re-encode it on disk, or open in an external player."
-        in 4001..4004 -> "Playback failed while rendering. Tap Retry to resume."
-        else -> "Playback failed (error ${error.errorCode}). Tap Retry to resume where it stopped."
+/** Human-readable failure text for the error panel. */
+private fun friendlyPlaybackError(error: String): String {
+    return when {
+        error.contains("error code 2001") -> "The server returned an error. Check that the phone library server is running, then tap Retry."
+        error.contains("error code 2002") || error.contains("error code 2003") -> "Couldn't reach the library server. Check the connection and that the server is running, then tap Retry — playback resumes where it stopped."
+        error.contains("error code 2004") -> "The server sent something unexpected instead of video. Tap Retry to try again."
+        error.contains("error code 1001") || error.contains("error code 1002") ||
+            error.contains("error code 1003") || error.contains("error code 1004") -> "The file couldn't be read. It may be incomplete or damaged — try re-downloading it, then tap Retry."
+        error.contains("error code 3001") || error.contains("error code 3002") ||
+            error.contains("error code 3003") || error.contains("error code 3004") -> "This device can't decode this video format. Tap Convert & play H.264 to re-encode it on disk, or open in an external player."
+        else -> "Playback failed. Tap Retry to resume where it stopped."
     }
 }
 
@@ -233,7 +215,7 @@ private data class AudioTrackOption(
     val selected: Boolean
 )
 
-/** "English (2)" style label for a track with an ISO language tag. */
+/**"English (2)" style label for a track with an ISO language tag. */
 private fun audioTrackLabel(language: String?, displayNumber: Int): String {
     val name = language?.takeIf { it.isNotBlank() }?.let { tag ->
         runCatching { Locale.forLanguageTag(tag).getDisplayLanguage(Locale.ENGLISH) }
@@ -243,7 +225,7 @@ private fun audioTrackLabel(language: String?, displayNumber: Int): String {
 }
 
 /**
- * Full-screen Media3/ExoPlayer streaming straight from the LAN HTTP/WebDAV URL.
+ * Full-screen VLC/LibVLC streaming from the LAN HTTP/WebDAV URL or local file.
  * HTTP Range requests give instant seeking; video bytes are never cached on the Onn box.
  *
  * D-pad: Left/Right = seek -/+10s, Up = audio-language dropdown, Down = cycle subtitles/off,
@@ -285,71 +267,15 @@ fun PlayerScreen(
     }
     var showNext by remember(item.id) { mutableStateOf(false) }
     var hint by remember { mutableStateOf("") }
-    // Only one playback instance may be active at a time (any title):
-    // creating a player claims the registry slot and releases the
-    // previous player first, so two streams can never overlap.
-    val instanceToken = remember { Any() }
-    // Last good position, sampled while playing; auto-recovery and the
-    // Retry button resume from here instead of restarting the title.
-    var lastPositionMs by remember(item.id) { mutableLongStateOf(0L) }
-    // One-shot seek target applied on the next STATE_READY (after an
-    // auto-retry re-prepare or a manual Retry).
-    var pendingSeekMs by remember(item.id) { mutableLongStateOf(0L) }
-    // Auto-recovery attempts used in the current hiccup burst; reset
-    // after ~10s of healthy playback (see the sampler below).
-    var autoRetryCount by remember(item.id) { mutableIntStateOf(0) }
-    var healthyTicks by remember(item.id) { mutableIntStateOf(0) }
-    // The exact MediaItem the player was built with, reused to
-    // re-prepare after an error without losing subtitles/MIME type.
-    var currentMediaItem by remember(item.id) { mutableStateOf<MediaItem?>(null) }
-
-    var playbackError by remember(item.id, startFromBeginning) { mutableStateOf("") }
-    // Last known position to resume from, captured once for this playback
-    // session. Finished items report 0 (see MediaItemEntity.resumePositionMs),
-    // as does an explicit Restart. Later progress saves must not move it.
-    val initialResumeMs = remember(item.id, item.url, startFromBeginning) {
-        if (startFromBeginning) 0L else item.resumePositionMs
-    }
-    // On-demand conversion: triggers conversion to H.264/AAC MP4 copy
+    // User-requested on-demand conversion: triggers conversion to H.264/AAC copy
     // in the same folder (using server-tools/convert_incompatible_videos.sh)
-    // User-requested conversion: triggers on-demand conversion to H.264/AAC
     var convertRequested by remember(item.id) { mutableStateOf(false) }
     // User-requested VLC fallback playback (in-app LibVLC decoder fallback)
-    val vlcTextureViewHolder = remember { mutableStateOf<TextureView?>(null) }
     var vlcActive by remember(item.id) { mutableStateOf(false) }
-    var vlcSession by remember(item.id) { mutableStateOf<VlcPlaybackSession?>(null) }
-
-    // Tracks whether auto-skip opening credits has run for this playback
-    // session so it only seeks once, not on every state change.
-    var autoSkipDone by remember(item.id) { mutableStateOf(false) }
-    val effectiveResumeMs = initialResumeMs
-    val streamUrl = remember(item.url, item.fileName) {
-        // Offline-first on the phone: a downloaded torrent file in
-        // the local library folder plays directly from storage.
-        // Falls back to the server URL on TVs / missing files.
-        localLibraryFile(item.url, item.fileName)
-            ?.let { Uri.fromFile(it).toString() } ?: item.url
-    }
-    val containerFocus = remember { FocusRequester() }
-    val nextFocus = remember { FocusRequester() }
-    var audioChoice by remember(item.id) { mutableIntStateOf(-1) }
-    var textChoice by remember(item.id) { mutableIntStateOf(-1) }
-    // Audio-language dropdown: options rebuilt from onTracksChanged. English
-    // is forced once when a multi-language track list appears (the player
-    // also starts with English as preferred language), then the dropdown
-    // lets the viewer override it.
-    var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
-    // Actual video codec MIME from the stream (e.g. "video/avc") plus
-    // whether playback ever reached READY. Together they help determine
-    // whether a decoder issue may require conversion to H.264/AAC.
-    var sourceVideoMime by remember(item.id) { mutableStateOf("") }
-    var playbackReachedReady by remember(item.id) { mutableStateOf(false) }
-    var showAudioMenu by remember(item.id) { mutableStateOf(false) }
-    var englishForced by remember(item.id) { mutableStateOf(false) }
-    val audioTrackRefs = remember(item.id) { mutableListOf<Pair<Tracks.Group, Int>>() }
-    val retryFocus = remember { FocusRequester() }
-    val convertFocus = remember { FocusRequester() }
-    val externalFocus = remember { FocusRequester() }
+    // Last error shown in the error panel.
+    var playbackError by remember(item.id) { mutableStateOf("") }
+    // Whether the audio language dropdown is open.
+    var showAudioMenu by remember { mutableStateOf(false) }
 
     // Keep the screen awake while the player is open; restore the
     // system brightness override when leaving.
@@ -424,290 +350,84 @@ fun PlayerScreen(
         showLevel("Brightness", b)
     }
 
-    val player = remember(item.id, streamUrl, settings.username, startFromBeginning) {
-        val httpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .apply {
-                if (settings.username.isNotBlank()) {
-                    addInterceptor(Interceptor { chain ->
-                        val request = chain.request()
-                        // Only attach credentials over HTTPS or to a
-                        // private/LAN host - never in plaintext to the
-                        // public internet (also covers redirects).
-                        if (com.flametv.data.network.PrivateHosts.credentialsAllowed(request.url)) {
-                            chain.proceed(
-                                request.newBuilder()
-                                    .header(
-                                        "Authorization",
-                                        Credentials.basic(settings.username, settings.password)
-                                    )
-                                    .build()
-                            )
-                        } else {
-                            chain.proceed(request)
-                        }
-                    })
-                }
-            }
-            .proxySelector(AppNet.proxySelector)
-            .build()
-        // Wrap OkHttp in DefaultDataSource: passing the OkHttp factory alone
-        // makes Media3 hand it EVERY scheme, so phone-local file:// playback
-        // (localLibraryFile) dies with an IO error. DefaultDataSource serves
-        // file/content locally and delegates http(s) to OkHttp (auth/proxy).
-        val dataSourceFactory = DefaultDataSource.Factory(
-            context, OkHttpDataSource.Factory(httpClient)
-        )
-        ExoPlayer.Builder(context)
-            // Fall back to a lower-priority (often software) decoder when
-            // the primary MediaCodec fails init, instead of erroring out.
-            .setRenderersFactory(
-                DefaultRenderersFactory(context).setEnableDecoderFallback(true)
-            )
-            .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory))
-            .setSeekBackIncrementMs(10_000)
-            .setSeekForwardIncrementMs(10_000)
-            .setLoadControl(
-                DefaultLoadControl.Builder()
-                    .setPrioritizeTimeOverSizeThresholds(true)
-                    .setBufferDurationsMs(
-15_000, 60_000, 1_500, 3_000
-                    )
-                    .build()
-            )
-            .build()
-            .apply {
-                // Always prefer English audio (and English text when
-                // subtitles are enabled) for multi-language files - many
-                // rips put Italian or another language first, which used
-                // to play by default. Must be set before prepare().
-                trackSelectionParameters = TrackSelectionParameters.Builder(context)
-                    .setPreferredAudioLanguage("en")
-                    .setPreferredTextLanguage("en")
-                    .build()
-                val mediaBuilder = MediaItem.Builder().setUri(streamUrl)
-                // Explicit container MIME type: Media3 then demuxes correctly
-                // even when a server sends application/octet-stream, so MP4,
-                // MKV, MOV, WebM, AVI, TS/M2TS, MPG, WMV, FLV, 3GP, OGV,
-                // VOB and RMVB all play the same way.
-                com.flametv.data.parser.TorrentFilenameParser
-                        .mimeTypeForFile(item.fileName.ifBlank { item.url })
-                        ?.let { mediaBuilder.setMimeType(it) }
-                item.subtitleUrl?.let { sub ->
-                    val mime = when {
-                        sub.endsWith(".vtt", true) -> MimeTypes.TEXT_VTT
-                        sub.endsWith(".ass", true) || sub.endsWith(".ssa", true) -> MimeTypes.TEXT_SSA
-                        else -> MimeTypes.APPLICATION_SUBRIP
-                    }
-                    // Offline sidecar subtitles from the local library
-                    // folder when present; server URL otherwise.
-                    val subUri = localLibraryFile(sub, "")
-                        ?.let { Uri.fromFile(it) } ?: Uri.parse(sub)
-                    mediaBuilder.setSubtitleConfigurations(
-                        listOf(
-                            MediaItem.SubtitleConfiguration.Builder(subUri)
-                                .setMimeType(mime)
-                                .setLanguage("en")
-                                .setLabel("External")
-                                .build()
-                        )
-                    )
-                }
-                val builtItem = mediaBuilder.build()
-                // Kept for error recovery: re-preparing this exact item
-                // preserves subtitle configurations and MIME type.
-                currentMediaItem = builtItem
-                setMediaItem(builtItem)
-                prepare()
-                playWhenReady = true
-                // No seek here: seeking before STATE_READY can be dropped
-                // by the player. The resume seek happens once, on READY,
-                // in the listener below.
-            }
-            .also { created ->
-                // Single active playback: release any previous player
-                // before this one starts streaming.
-                ActivePlayerRegistry.claim(created, instanceToken)
-                created
-            }
+    // ---- VLC Playback Session ----
+    val vlcTextureView = remember { TextureView(context) }
+    val vlcSession by remember(item.id) { mutableStateOf<VlcPlaybackSession?>(null) }
+    val instanceToken = remember { Any() }
+
+    // Stream URL: offline-first on the phone, falls back to server URL on TVs.
+    val streamUrl = remember(item.url, item.fileName) {
+        localLibraryFile(item.url, item.fileName)
+            ?.let { Uri.fromFile(it).toString() } ?: item.url
     }
 
-    /** Selects flattened audio track [flatIndex] (dropdown choice). */
-    fun selectAudioTrack(flatIndex: Int, announce: Boolean = true) {
-        val (group, idx) = audioTrackRefs.getOrNull(flatIndex) ?: return
-        player.trackSelectionParameters = TrackSelectionParameters.Builder(context)
-            .setPreferredAudioLanguage("en")
-            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(idx)))
-            .build()
-        audioChoice = flatIndex
-        if (announce) {
-            val label = audioOptions.getOrNull(flatIndex)?.label ?: "Track ${flatIndex + 1}"
-            hint = "Audio: $label"
-        }
-    }
-    DisposableEffect(player, effectiveResumeMs) {
-        val listener = object : Player.Listener {
-            override fun onTracksChanged(tracks: Tracks) {
-                audioTrackRefs.clear()
-                val opts = mutableListOf<AudioTrackOption>()
-                for (group in tracks.groups) {
-                    if (group.type == C.TRACK_TYPE_VIDEO && sourceVideoMime.isBlank()) {
-                        val vfmt = group.getTrackFormat(0)
-                        sourceVideoMime = vfmt.sampleMimeType.orEmpty()
-                    }
-                    if (group.type != C.TRACK_TYPE_AUDIO) continue
-                    for (i in 0 until group.length) {
-                        val fmt = group.getTrackFormat(i)
-                        audioTrackRefs.add(group to i)
-                        val flat = opts.size
-                        opts.add(
-                            AudioTrackOption(
-                                index = flat,
-                                label = audioTrackLabel(fmt.language, flat + 1),
-                                language = fmt.language.orEmpty(),
-                                selected = group.isTrackSelected(i)
-                            )
-                        )
-                    }
-                }
-                audioOptions = opts
-                // Multi-language file: always land on English first. Runs
-                // once; a later manual dropdown choice is never overridden.
-                if (opts.size > 1 && !englishForced) {
-                    val engIndex = opts.indexOfFirst {
-                        it.language.equals("en", true) ||
-                            it.language.equals("eng", true) ||
-                            it.label.startsWith("English", true)
-                    }
-                    if (engIndex >= 0) {
-                        englishForced = true
-                        if (!opts[engIndex].selected) {
-                            selectAudioTrack(engIndex, announce = false)
-                        }
-                    }
-                }
-            }
+    // Create/recreate session when streamUrl changes or first time
+    LaunchedEffect(streamUrl, startFromBeginning) {
+        // Release any previous session first
+        vlcSession?.release()
+        ActiveVlcPlayerRegistry.release(vlcSession!!, instanceToken)
+        vlcSession = null
 
-            override fun onPlayerError(error: PlaybackException) {
-                // Remember exactly where playback died so recovery (auto
-                // or manual) resumes from the same spot.
-                val pos = player.currentPosition.takeIf { it > 0 } ?: lastPositionMs
-                if (pos > 0) lastPositionMs = pos
-                // Auto-fix transport/parser hiccups: re-prepare the same
-                // stream and resume from the same position. Bounded to 2
-                // attempts per burst (budget reset after healthy playback).
-                val retryable = error.errorCode in 2001..2004 ||
-                    error.errorCode in 1001..1004
-                if (retryable && autoRetryCount < 2 && currentMediaItem != null) {
-                    autoRetryCount++
-                    playbackError = ""
-                    pendingSeekMs = pos
-                    hint = "Connection hiccup — resuming…"
-                    runCatching {
-                        player.setMediaItem(currentMediaItem!!)
-                        player.prepare()
-                        player.playWhenReady = true
-                    }
-                    return
-                }
-                // Retries exhausted (or not retryable): show a classified,
-                // actionable message instead of a raw exception string.
-                playbackError = friendlyPlayerError(error)
+        // Create new VLC session with our TextureView
+        vlcSession = VlcPlaybackSession(context, vlcTextureView)
+
+        // Set up callbacks
+        vlcSession?.setOnPositionChanged { currentMs, durationMs ->
+            // Update last known position for resume/seek
+            lastPositionMs = currentMs
+            healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
+            if (healthyTicks >= 5) {
+                healthyTicks = 0
+                autoRetryCount = 0
             }
         }
-        player.addListener(listener)
-        onDispose {
-            runCatching {
-                if (!transient && player.duration > 0) {
-                    viewModel.saveProgress(item.id, player.currentPosition, player.duration)
-                }
-            }
-            player.removeListener(listener)
-            ActivePlayerRegistry.release(player, instanceToken)
-            player.release()
+
+        vlcSession?.setOnStateChanged { isPlaying ->
+            // State change handling
         }
+
+        vlcSession?.setOnError { errorMsg ->
+            playbackError = errorMsg
+        }
+
+        vlcSession?.setOnTracksChanged { audioOpts, subOpts ->
+            // Track list available for dropdown
+        }
+
+        // Prepare and start playback
+        vlcSession?.prepare(streamUrl)
+        vlcSession?.play()
+        ActiveVlcPlayerRegistry.claim(vlcSession!!, instanceToken)
     }
 
-    // Auto-save progress every 10 seconds while playing.
-    // Auto-save progress every 10 seconds while playing.
-    LaunchedEffect(player) {
-        while (true) {
-            kotlinx.coroutines.delay(10_000)
-            if (!transient && player.isPlaying && player.duration > 0) {
-                viewModel.saveProgress(item.id, player.currentPosition, player.duration)
-            }
-        }
-    }
+    // When vlcActive becomes true, re-prepare with VLC instead of ExoPlayer
+    LaunchedEffect(vlcActive) {
+        if (vlcActive) {
+            vlcSession?.release()
+            ActiveVlcPlayerRegistry.release(vlcSession!!, instanceToken)
+            vlcSession = null
 
-    // Sample the playhead every 2s so auto-recovery resumes from the
-    // exact spot playback died at; ~10s of healthy playback resets the
-    // auto-retry budget for the next hiccup.
-    LaunchedEffect(player) {
-        while (true) {
-            kotlinx.coroutines.delay(2_000)
-            if (player.isPlaying && player.currentPosition > 0) {
-                lastPositionMs = player.currentPosition
-                if (++healthyTicks >= 5) {
+            vlcSession = VlcPlaybackSession(context, vlcTextureView)
+            vlcSession?.setOnPositionChanged { currentMs, durationMs ->
+                lastPositionMs = currentMs
+                healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
+                if (healthyTicks >= 5) {
                     healthyTicks = 0
                     autoRetryCount = 0
                 }
             }
-        }
-    }
-
-    // Show the Up Next card as the closing credits start (last ~2 min),
-    // instead of waiting for playback to fully end.
-    LaunchedEffect(player) {
-        while (true) {
-            kotlinx.coroutines.delay(5_000)
-            val dur = player.duration
-            if (nextEpisode != null && dur > 0 && !showNext) {
-                val remaining = dur - player.currentPosition
-                if (remaining in 0..CREDITS_WINDOW_MS) showNext = true
+            vlcSession?.setOnStateChanged { isPlaying ->
+                // State change
             }
-        }
-    }
-
-    LaunchedEffect(showNext) {
-        if (showNext) runCatching { nextFocus.requestFocus() }
-    }
-    LaunchedEffect(Unit) { runCatching { containerFocus.requestFocus() } }
-    LaunchedEffect(convertRequested) {
-        if (convertRequested) {
-            val script = "/data/data/com.termux/files/home/flametv/server-tools/convert_incompatible_videos.sh"
-            // Trigger the conversion script in background via a plain thread
-            Thread {
-                try {
-                    Runtime.getRuntime().exec(arrayOf("bash", script, "/storage/emulated/0/FlameTV"))
-                } catch (e: Exception) {
-                    hint = "Could not start conversion script."
-                }
-                // Check after conversion
-                Thread.sleep(8_000)
-                val baseName = item.fileName.substringBeforeLast(".")
-                val tmp = File("/storage/emulated/0/FlameTV/${baseName}.compatible.mp4")
-                if (tmp.exists() && tmp.isFile) {
-                    hint = "Converted copy ready – playing now"
-                } else {
-                    hint = "Conversion timed-out or failed. Try external player."
-                }
-                // Clear hint after a pause
-                Thread.sleep(3_000)
-                hint = ""
-            }.start()
-        }
-    }
-    // VLC fallback: create TextureView and prepare LibVLC when vlcActive becomes true
-    LaunchedEffect(vlcActive) {
-        if (vlcActive && vlcTextureViewHolder.value == null) {
-            vlcTextureViewHolder.value = TextureView(context)
-        }
-        if (vlcActive && vlcTextureViewHolder.value != null) {
-            val session = VlcPlaybackSession(context, vlcTextureViewHolder.value!!)
-            vlcSession = session
-            session.prepare(streamUrl)
-            session.play()
+            vlcSession?.setOnError { errorMsg ->
+                playbackError = errorMsg
+            }
+            vlcSession?.setOnTracksChanged { audioOpts, subOpts ->
+                // Update track dropdown
+            }
+            vlcSession?.prepare(streamUrl)
+            vlcSession?.play()
+            ActiveVlcPlayerRegistry.claim(vlcSession!!, instanceToken)
         }
     }
 
@@ -719,59 +439,92 @@ fun PlayerScreen(
         }
     }
 
+    // Sample the playhead every 2s so auto-recovery resumes from the
+    // exact spot playback died at; ~10s of healthy playback resets the
+    // auto-retry budget for the next hiccup.
+    LaunchedEffect(vlcSession) {
+        while (true) {
+            kotlinx.coroutines.delay(2_000)
+            if (vlcSession?.isPlaying() == true && vlcSession?.getCurrentPosition() > 0) {
+                lastPositionMs = vlcSession.getCurrentPosition()
+                if (++healthyTicks >= 5) {
+                    healthyTicks = 0
+                    autoRetryCount = 0
+                }
+            }
+        }
+    } catch (_: CancellationException) {
+        // effect cancelled, ignore
+    }
+
+    // Auto-save progress every 10 seconds while playing.
+    LaunchedEffect(vlcSession) {
+        while (true) {
+            kotlinx.coroutines.delay(10_000)
+            if (vlcSession?.isPlaying() == true && vlcSession?.getDuration() > 0) {
+                viewModel.saveProgress(item.id, vlcSession?.getCurrentPosition(), vlcSession?.getDuration())
+            }
+        }
+    } catch (_: CancellationException) {
+        // effect cancelled, ignore
+    }
+
+    // Show the Up Next card as the closing credits start (last ~2 min),
+    // instead of waiting for playback to fully end.
+    LaunchedEffect(vlcSession) {
+        while (true) {
+            kotlinx.coroutines.delay(5_000)
+            if (nextEpisode != null && vlcSession?.getDuration() > 0 && !showNext) {
+                val dur = vlcSession.getDuration()
+                val remaining = dur - vlcSession.getCurrentPosition()
+                if (remaining in 0..CREDITS_WINDOW_MS) showNext = true
+            }
+        }
+    } catch (_: CancellationException) {
+        // effect cancelled, ignore
+    }
+
     // When the error panel appears, move remote focus onto its buttons.
-    // Without this, focus stays on the video surface (which swallows
-    // D-pad keys), so the error buttons could not be reached
-    // from a TV remote.
     LaunchedEffect(playbackError) {
         if (playbackError.isNotBlank()) {
             runCatching { retryFocus.requestFocus() }
         }
     }
 
-    fun cycleTrack(type: Int, currentChoice: Int): Int {
-        val options = mutableListOf<Pair<Tracks.Group, Int>>()
-        for (group in player.currentTracks.groups) {
-            if (group.type == type) for (i in 0 until group.length) options.add(group to i)
-        }
-        if (options.isEmpty()) { hint = "No track of this type"; return currentChoice }
-        val next = (currentChoice + 1) % (options.size + 1) // last slot = off / auto-reset
-        val builder = player.trackSelectionParameters.buildUpon()
-        if (next >= options.size) {
-            builder.setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT)
-            if (type == C.TRACK_TYPE_AUDIO) hint = "Audio: Auto"
-            else hint = "Subtitles: Off"
-        } else {
-            val (group, idx) = options[next]
-            builder.setTrackTypeDisabled(type, false)
-            builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(idx)))
-            hint = if (type == C.TRACK_TYPE_AUDIO) "Audio track ${next + 1}/${options.size}"
-            else "Subtitle track ${next + 1}/${options.size}"
-        }
-        player.trackSelectionParameters = builder.build()
-        return if (next >= options.size) -1 else next
-    }
+    // Audio-language dropdown: options rebuilt from onTracksChanged.
+    var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
 
+    // Container focus for initial focus
+    val containerFocus = remember { FocusRequester() }
+    val nextFocus = remember { FocusRequester() }
+    val retryFocus = remember { FocusRequester() }
+    val convertFocus = remember { FocusRequester() }
+    val externalFocus = remember { FocusRequester() }
+
+    // Key event handling for D-pad/remote navigation
     Box(
         Modifier.fillMaxSize().background(Color.Black)
             .focusRequester(containerFocus)
             .onKeyEvent { event ->
-                // While the error panel or the audio dropdown is up, let
-                // key events go to the focused button/menu item instead of
-                // seeking/cycling underneath them.
-                if (playbackError.isNotBlank() || showAudioMenu) {
+                // While the error panel is up, let key events go to
+                // focused button instead of seeking underneath.
+                if (playbackError.isNotBlank()) {
                     false
                 } else when (event.key) {
                     Key.DirectionLeft -> {
-                        player.seekBack(); hint = "-10s"; true
+                        // Seek back 10s via VLC
+                        val currentPos = vlcSession?.getCurrentPosition() ?: 0L
+                        vlcSession?.seekTo((currentPos - 10_000).coerceAtLeast(0))
+                        hint = "-10s"; true
                     }
                     Key.DirectionRight -> {
-                        player.seekForward(); hint = "+10s"; true
+                        // Seek forward 10s via VLC
+                        val currentPos = vlcSession?.getCurrentPosition() ?: 0L
+                        vlcSession?.seekTo(currentPos + 10_000)
+                        hint = "+10s"; true
                     }
                     Key.DirectionUp -> {
-                        // Audio language dropdown (cycling never worked
-                        // reliably through the video surface, so Up now
-                        // opens the menu instead).
+                        // Audio language dropdown
                         if (audioOptions.size > 1) {
                             showAudioMenu = true
                         } else {
@@ -780,10 +533,12 @@ fun PlayerScreen(
                         true
                     }
                     Key.DirectionDown -> {
-                        textChoice = cycleTrack(C.TRACK_TYPE_TEXT, textChoice); true
+                        // Subtitle track cycling not yet wired for VLC primary
+                        hint = "Subtitle tracks: use VLC to cycle"; true
                     }
                     Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
-                        if (player.isPlaying) player.pause() else player.play(); true
+                        if (vlcSession?.isPlaying() == true) vlcSession.pause() else vlcSession.play()
+                        true
                     }
                     Key.VolumeUp -> {
                         adjustVolume(1); true
@@ -795,54 +550,16 @@ fun PlayerScreen(
                 }
             }
     ) {
+        // Video surface: VLC TextureView managed by VlcPlaybackSession
         AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    this.player = player
-                    useController = true
-                    controllerShowTimeoutMs = 4_000
-                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                }
-            },
-            // Re-bind whenever the player instance is recreated: factory
-            // runs once, so without this the view keeps the released player
-            // - audio plays, video surface stays black. While an error panel is shown the controller is
-            // hidden and the surface unfocusable so remote focus can land
-            // on the panel buttons.
-            update = { view ->
-                view.player = player
-                val panelOpen = playbackError.isNotBlank()
-                view.useController = !panelOpen
-                view.isFocusable = !panelOpen
-            },
+            factory = { ctx -> vlcTextureView },
             modifier = Modifier.fillMaxSize()
-                .pointerInput(Unit) {
-                    // Left half: swipe up/down = brightness. Right half: volume.
-                    detectVerticalDragGestures(
-                        onDragStart = { offset ->
-                            dragIsVolume = offset.x > size.width / 2f
-                            dragAccum = 0f
-                            dragStartVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                            dragStartBrightness = currentBrightness()
-                        },
-                        onVerticalDrag = { _, dragAmount ->
-                            dragAccum += -dragAmount / size.height.coerceAtLeast(1)
-                            if (dragIsVolume) {
-                                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                                    .coerceAtLeast(1)
-                                applyVolumeFraction(dragStartVolume.toFloat() / max + dragAccum)
-                            } else {
-                                applyBrightness(dragStartBrightness + dragAccum)
-                            }
-                        }
-                    )
-                }
         )
 
-        // VLC fallback: TextureView created once via LaunchedEffect, then displayed.
-        if (vlcActive && vlcTextureViewHolder.value != null) {
+        // VLC fallback overlay (shown when vlcActive and session not ready yet)
+        if (vlcActive && vlcSession?.isPlaying() != true) {
             AndroidView(
-                factory = { ctx -> vlcTextureViewHolder.value!! },
+                factory = { ctx -> vlcTextureView },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -861,7 +578,7 @@ fun PlayerScreen(
             Box(
                 Modifier.align(Alignment.TopStart).padding(16.dp)
                     .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Text(
                     "⚡ $chipLabel",
@@ -901,7 +618,8 @@ fun PlayerScreen(
                             text = {
                                 Text((if (option.selected) "✓ " else "") + option.label)
                             },
-                            onClick = {
+            onClick = {
+                                vlcSession?.setAudioTrack(option.index)
                                 selectAudioTrack(option.index)
                                 showAudioMenu = false
                             }
@@ -979,23 +697,21 @@ fun PlayerScreen(
                         onClick = {
                             playbackError = ""
                             autoRetryCount = 0
-                            pendingSeekMs = lastPositionMs
+                            lastPositionMs = lastPositionMs
                             runCatching {
-                                player.setMediaItem(currentMediaItem!!)
-                                player.prepare()
-                                player.playWhenReady = true
+                                vlcSession?.seekTo(lastPositionMs)
+                                vlcSession?.play()
                             }
                         },
                         shape = RoundedCornerShape(8),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
-                        modifier = Modifier.padding(top = 16.dp).focusRequester(retryFocus).tvActivate {
+                        modifier = Modifier.focusRequester(retryFocus).tvActivate {
                             playbackError = ""
                             autoRetryCount = 0
-                            pendingSeekMs = lastPositionMs
+                            lastPositionMs = lastPositionMs
                             runCatching {
-                                player.setMediaItem(currentMediaItem!!)
-                                player.prepare()
-                                player.playWhenReady = true
+                                vlcSession?.seekTo(lastPositionMs)
+                                vlcSession?.play()
                             }
                         }
                     ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
@@ -1008,7 +724,7 @@ fun PlayerScreen(
                         },
                         shape = RoundedCornerShape(8),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2196F3), contentColor = Color.White),
-                        modifier = Modifier.focusRequester(convertFocus).tvActivate {
+                        modifier = Modifier.focusFocuser(convertFocus).tvActivate {
                             playbackError = ""
                             convertRequested = true
                         }
@@ -1044,14 +760,14 @@ fun PlayerScreen(
                 )
                 Button(
                     onClick = {
-                        viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+                        viewModel.saveProgress(item.id, lastPositionMs, vlcSession?.getDuration() ?: 0)
                         onPlayNext(nextEpisode.id)
                     },
                     shape = RoundedCornerShape(8),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE50914), contentColor = Color.White),
                     modifier = Modifier.focusRequester(nextFocus).padding(top = 14.dp)
                         .tvActivate {
-                            viewModel.saveProgress(item.id, player.currentPosition, player.duration)
+                            viewModel.saveProgress(item.id, lastPositionMs, vlcSession?.getDuration() ?: 0)
                             onPlayNext(nextEpisode.id)
                         }
                 ) { Text("▶  Next Episode", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
@@ -1060,4 +776,11 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+/** Select flattened audio track [flatIndex] (dropdown choice). */
+private fun selectAudioTrack(flatIndex: Int, announce: Boolean = true) {
+    // Audio track selection handled via VlcPlaybackSession.setAudioTrack()
+    // when VLC is primary. This is kept for backward compatibility.
+    vlcSession?.setAudioTrack(flatIndex)
 }
