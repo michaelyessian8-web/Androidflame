@@ -9,6 +9,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.WindowManager
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,6 +86,7 @@ import okhttp3.OkHttpClient
 import kotlin.math.max
 import kotlin.math.roundToInt
 import java.util.concurrent.TimeUnit
+import com.flametv.ui.screen.VlcPlaybackSession
 
 /**
  * Opening credits/recap skip for TV episodes when the "Auto-skip opening
@@ -312,13 +314,13 @@ fun PlayerScreen(
     // in the same folder (using server-tools/convert_incompatible_videos.sh)
     // User-requested conversion: triggers on-demand conversion to H.264/AAC
     var convertRequested by remember(item.id) { mutableStateOf(false) }
-    // User-requested external player intent
-    var externalPlayerRequested by remember(item.id) { mutableStateOf(false) }
+    // User-requested VLC fallback playback (in-app LibVLC decoder fallback)
+    val vlcTextureViewHolder = remember { mutableStateOf<TextureView?>(null) }
+    var vlcActive by remember(item.id) { mutableStateOf(false) }
 
     // Tracks whether auto-skip opening credits has run for this playback
     // session so it only seeks once, not on every state change.
     var autoSkipDone by remember(item.id) { mutableStateOf(false) }
-    val effectiveResumeMs = initialResumeMs
     val streamUrl = remember(item.url, item.fileName) {
         // Offline-first on the phone: a downloaded torrent file in
         // the local library folder plays directly from storage.
@@ -346,9 +348,6 @@ fun PlayerScreen(
     val retryFocus = remember { FocusRequester() }
     val convertFocus = remember { FocusRequester() }
     val externalFocus = remember { FocusRequester() }
-    val externalPlayerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { }
 
     // Keep the screen awake while the player is open; restore the
     // system brightness override when leaving.
@@ -697,19 +696,14 @@ fun PlayerScreen(
             }.start()
         }
     }
-    LaunchedEffect(externalPlayerRequested) {
-        if (externalPlayerRequested) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(Uri.parse(item.url), "video/*")
-                    addCategory(Intent.CATEGORY_DEFAULT)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                // Always show chooser so Kodi, VLC, MX Player, etc. all appear
-                context.startActivity(Intent.createChooser(intent, "Open with"))
-            } catch (e: ActivityNotFoundException) {
-                hint = "No video player installed on this device."
-            }
+    LaunchedEffect(vlcActive, vlcTextureViewHolder.value) {
+        if (vlcActive && vlcTextureViewHolder.value == null) {
+            vlcTextureViewHolder.value = TextureView(context)
+        }
+        if (vlcActive && vlcTextureViewHolder.value != null) {
+            val session = VlcPlaybackSession(context, vlcTextureViewHolder.value!!)
+            session.prepare(streamUrl)
+            session.play()
         }
     }
 
@@ -832,6 +826,14 @@ fun PlayerScreen(
                     )
                 }
         )
+
+        // VLC fallback: TextureView created once via LaunchedEffect, then displayed.
+        if (vlcActive && vlcTextureViewHolder.value != null) {
+            AndroidView(
+                factory = { ctx -> vlcTextureViewHolder.value!! },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         // Stream-type label for transient (host-streamed) playback, so the
         // viewer can tell a temporary magnet stream from a saved library
@@ -1000,19 +1002,19 @@ fun PlayerScreen(
                         }
                     ) { Text("🔧  Convert & play H.264", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
 
-                    // ▶︎ Open in external player (VLC / MX Player)
+                    // ▶︎ Play with VLC (in-app LibVLC decoder fallback)
                     Button(
                         onClick = {
                             playbackError = ""
-                            externalPlayerRequested = true
+                            vlcActive = true
                         },
                         shape = RoundedCornerShape(8),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9C27B0), contentColor = Color.White),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6200EE), contentColor = Color.White),
                         modifier = Modifier.focusRequester(externalFocus).tvActivate {
                             playbackError = ""
-                            externalPlayerRequested = true
+                            vlcActive = true
                         }
-                    ) { Text("📱  Open in External Player", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                    ) { Text("📟  Play with VLC", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }

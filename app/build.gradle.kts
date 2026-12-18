@@ -127,6 +127,9 @@ dependencies {
     // Coil (configured with a strict 30 MB disk cache in FlameTVApplication)
     implementation("io.coil-kt:coil-compose:2.5.0")
 
+    // LibVLC for in-app decoder fallback (10-bit, AV1, etc.)
+    implementation("org.videolan.android:libvlc-all:3.2.6")
+
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("androidx.navigation:navigation-compose:2.7.7")
