@@ -469,7 +469,8 @@ fun PlayerScreen(
                         hint = "Subtitle tracks: use VLC to cycle"; true
                     }
                     Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
-                        if (vlcSession?.isPlaying() == true) vlcSession.pause() else vlcSession.play()
+                        val s = vlcSession
+                                if (s?.isPlaying() == true) s.pause() else s?.play()
                         true
                     }
                     Key.VolumeUp -> {
