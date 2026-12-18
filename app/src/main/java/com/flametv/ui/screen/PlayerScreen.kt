@@ -5,14 +5,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.media.AudioManager
-import android.net.Uri
-import android.provider.Settings
-import android.view.KeyEvent
 import android.view.WindowManager
+import java.util.Locale
+import java.net.URLDecoder
+import android.net.Uri
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,25 +45,18 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.flametv.automation.DeviceRole
 import com.flametv.data.database.MediaItemEntity
 import com.flametv.ui.LibraryViewModel
 import com.flametv.ui.nextEpisodeAfter
 import com.flametv.ui.tvActivate
-import okhttp3.Credentials
-import okhttp3.Interceptor
 import java.io.File
-import java.net.URLDecoder
-import java.util.Locale
-import com.flametv.server.AppNet
-import okhttp3.OkHttpClient
-import kotlin.math.max
 import kotlin.math.roundToInt
-import java.util.concurrent.TimeUnit
 import com.flametv.ui.screen.VlcPlaybackSession
 
 /**
@@ -305,7 +296,7 @@ fun PlayerScreen(
 
     // ---- VLC Playback Session ----
     val vlcTextureView = remember { TextureView(context) }
-    val vlcSession by remember(item.id) { mutableStateOf<VlcPlaybackSession?>(null) }
+    var vlcSession by remember(item.id) { mutableStateOf<VlcPlaybackSession?>(null) }
     val instanceToken = remember { Any() }
 
     // Stream URL: offline-first on the phone, falls back to server URL on TVs.
@@ -317,16 +308,15 @@ fun PlayerScreen(
     // Create/recreate session when streamUrl changes or first time
     LaunchedEffect(streamUrl, startFromBeginning) {
         // Release any previous session first
-        vlcSession?.release()
-        ActiveVlcPlayerRegistry.release(vlcSession!!, instanceToken)
+        vlcSession?.let {
+            ActiveVlcPlayerRegistry.release(it, instanceToken)
+            it.release()
+        }
         vlcSession = null
 
         // Create new VLC session with our TextureView
-        vlcSession = VlcPlaybackSession(context, vlcTextureView)
-
-        // Set up callbacks
-        vlcSession?.setOnPositionChanged { currentMs, durationMs ->
-            // Update last known position for resume/seek
+        val session = VlcPlaybackSession(context, vlcTextureView)
+        session.onPositionChanged = { currentMs, _ ->
             lastPositionMs = currentMs
             healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
             if (healthyTicks >= 5) {
@@ -334,34 +324,30 @@ fun PlayerScreen(
                 autoRetryCount = 0
             }
         }
-
-        vlcSession?.setOnStateChanged { isPlaying ->
-            // State change handling
+        session.onStateChanged = { _ -> }
+        session.onError = { errorMsg -> playbackError = errorMsg }
+        session.onTracksChanged = { audioNames, _ ->
+            audioOptions = audioNames.mapIndexed { idx, name ->
+                AudioTrackOption(index = idx, label = name, language = name, selected = false)
+            }
         }
-
-        vlcSession?.setOnError { errorMsg ->
-            playbackError = errorMsg
-        }
-
-        vlcSession?.setOnTracksChanged { audioOpts, subOpts ->
-            // Track list available for dropdown
-        }
-
-        // Prepare and start playback
-        vlcSession?.prepare(streamUrl)
-        vlcSession?.play()
-        ActiveVlcPlayerRegistry.claim(vlcSession!!, instanceToken)
+        session.prepare(streamUrl)
+        session.play()
+        ActiveVlcPlayerRegistry.claim(session, instanceToken)
+        vlcSession = session
     }
 
     // When vlcActive becomes true, re-prepare with VLC instead of ExoPlayer
     LaunchedEffect(vlcActive) {
         if (vlcActive) {
-            vlcSession?.release()
-            ActiveVlcPlayerRegistry.release(vlcSession!!, instanceToken)
+            vlcSession?.let {
+                ActiveVlcPlayerRegistry.release(it, instanceToken)
+                it.release()
+            }
             vlcSession = null
 
-            vlcSession = VlcPlaybackSession(context, vlcTextureView)
-            vlcSession?.setOnPositionChanged { currentMs, durationMs ->
+            val session = VlcPlaybackSession(context, vlcTextureView)
+            session.onPositionChanged = { currentMs, _ ->
                 lastPositionMs = currentMs
                 healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
                 if (healthyTicks >= 5) {
@@ -369,18 +355,17 @@ fun PlayerScreen(
                     autoRetryCount = 0
                 }
             }
-            vlcSession?.setOnStateChanged { isPlaying ->
-                // State change
+            session.onStateChanged = { _ -> }
+            session.onError = { errorMsg -> playbackError = errorMsg }
+            session.onTracksChanged = { audioNames, _ ->
+                audioOptions = audioNames.mapIndexed { idx, name ->
+                    AudioTrackOption(index = idx, label = name, language = name, selected = false)
+                }
             }
-            vlcSession?.setOnError { errorMsg ->
-                playbackError = errorMsg
-            }
-            vlcSession?.setOnTracksChanged { audioOpts, subOpts ->
-                // Update track dropdown
-            }
-            vlcSession?.prepare(streamUrl)
-            vlcSession?.play()
-            ActiveVlcPlayerRegistry.claim(vlcSession!!, instanceToken)
+            session.prepare(streamUrl)
+            session.play()
+            ActiveVlcPlayerRegistry.claim(session, instanceToken)
+            vlcSession = session
         }
     }
 
@@ -398,28 +383,24 @@ fun PlayerScreen(
     LaunchedEffect(vlcSession) {
         while (true) {
             kotlinx.coroutines.delay(2_000)
-            if (vlcSession?.isPlaying() == true && vlcSession?.getCurrentPosition() > 0) {
-                lastPositionMs = vlcSession.getCurrentPosition()
+            if (vlcSession?.isPlaying() == true && (vlcSession?.getCurrentPosition() ?: 0L) > 0L) {
+                lastPositionMs = vlcSession?.getCurrentPosition() ?: 0L
                 if (++healthyTicks >= 5) {
                     healthyTicks = 0
                     autoRetryCount = 0
                 }
             }
         }
-    } catch (_: CancellationException) {
-        // effect cancelled, ignore
     }
 
     // Auto-save progress every 10 seconds while playing.
     LaunchedEffect(vlcSession) {
         while (true) {
             kotlinx.coroutines.delay(10_000)
-            if (vlcSession?.isPlaying() == true && vlcSession?.getDuration() > 0) {
+            if (vlcSession?.isPlaying() == true && (vlcSession?.getDuration() ?: 0L) > 0L) {
                 viewModel.saveProgress(item.id, vlcSession?.getCurrentPosition(), vlcSession?.getDuration())
             }
         }
-    } catch (_: CancellationException) {
-        // effect cancelled, ignore
     }
 
     // Show the Up Next card as the closing credits start (last ~2 min),
@@ -427,14 +408,12 @@ fun PlayerScreen(
     LaunchedEffect(vlcSession) {
         while (true) {
             kotlinx.coroutines.delay(5_000)
-            if (nextEpisode != null && vlcSession?.getDuration() > 0 && !showNext) {
-                val dur = vlcSession.getDuration()
-                val remaining = dur - vlcSession.getCurrentPosition()
+            if (nextEpisode != null && (vlcSession?.getDuration() ?: 0L) > 0L && !showNext) {
+                val dur = vlcSession?.getDuration() ?: 0L
+                val remaining = dur - (vlcSession?.getCurrentPosition() ?: 0L)
                 if (remaining in 0..CREDITS_WINDOW_MS) showNext = true
             }
         }
-    } catch (_: CancellationException) {
-        // effect cancelled, ignore
     }
 
     // When the error panel appears, move remote focus onto its buttons.
@@ -508,14 +487,6 @@ fun PlayerScreen(
             factory = { ctx -> vlcTextureView },
             modifier = Modifier.fillMaxSize()
         )
-
-        // VLC fallback overlay (shown when vlcActive and session not ready yet)
-        if (vlcActive && vlcSession?.isPlaying() != true) {
-            AndroidView(
-                factory = { ctx -> vlcTextureView },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
 
         // Stream-type label for transient (host-streamed) playback, so the
         // viewer can tell a temporary magnet stream from a saved library
@@ -676,7 +647,7 @@ fun PlayerScreen(
                         },
                         shape = RoundedCornerShape(8),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2196F3), contentColor = Color.White),
-                        modifier = Modifier.focusFocuser(convertFocus).tvActivate {
+                        modifier = Modifier.focusRequester(convertFocus).tvActivate {
                             playbackError = ""
                             convertRequested = true
                         }

@@ -94,50 +94,48 @@ class VlcPlaybackSession(
                             isPrepared = true
                             Log.d(TAG, "VLC opened/prepared")
                             enumerateTracks()
-                            onPositionChanged?.(mediaPlayer?.time ?: 0L, mediaPlayer?.length ?: 0L)
-                            onStateChanged?.(mediaPlayer?.isPlaying ?: false)
+                            onPositionChanged?.invoke(mediaPlayer?.time ?: 0L, mediaPlayer?.length ?: 0L)
+                            onStateChanged?.invoke(mediaPlayer?.isPlaying == true)
                         }
 
                         MediaPlayer.Event.Playing -> {
                             Log.d(TAG, "VLC playing")
                             playbackStarted = true
-                            onStateChanged?.(true)
-                            onPositionChanged?.(mediaPlayer?.time ?: 0L, mediaPlayer?.length ?: 0L)
+                            onStateChanged?.invoke(true)
+                            onPositionChanged?.invoke(mediaPlayer?.time ?: 0L, mediaPlayer?.length ?: 0L)
                         }
 
                         MediaPlayer.Event.Paused -> {
                             Log.d(TAG, "VLC paused")
-                            onStateChanged?.(false)
+                            onStateChanged?.invoke(false)
                         }
 
                         MediaPlayer.Event.Stopped -> {
                             Log.d(TAG, "VLC stopped")
-                            onStateChanged?.(false)
+                            onStateChanged?.invoke(false)
                         }
 
                         MediaPlayer.Event.EndReached -> {
                             Log.d(TAG, "VLC end reached")
-                            onStateChanged?.(false)
+                            onStateChanged?.invoke(false)
                         }
 
                         MediaPlayer.Event.EncounteredError -> {
                             Log.e(TAG, "VLC encountered error")
-                            onError?.("Playback failed. Tap Retry to resume, or open in an external player.")
-                            onStateChanged?.(false)
+                            onError?.invoke("Playback failed. Tap Retry to resume, or open in an external player.")
+                            onStateChanged?.invoke(false)
                         }
 
                         MediaPlayer.Event.TimeChanged -> {
-                            onPositionChanged?.(mediaPlayer?.time ?: 0L, mediaPlayer?.length ?: 0L)
+                            onPositionChanged?.invoke(mediaPlayer?.time ?: 0L, mediaPlayer?.length ?: 0L)
                         }
 
                         MediaPlayer.Event.LengthChanged -> {
-                            onPositionChanged?.(mediaPlayer?.time ?: 0L, event.getLengthChanged())
+                            onPositionChanged?.invoke(mediaPlayer?.time ?: 0L, event.lengthChanged)
                         }
 
                         MediaPlayer.Event.Buffering -> {
-                            // Log buffering progress
-                            val percent = (event.argf1 * 100).toInt()
-                            Log.d(TAG, "VLC buffering: $percent%")
+                            Log.d(TAG, "VLC buffering: ${event.buffering}%")
                         }
 
                         MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted,
@@ -167,14 +165,14 @@ class VlcPlaybackSession(
     fun play() {
         mediaPlayer?.play()
         Log.d(TAG, "Play")
-        onStateChanged?.(mediaPlayer?.isPlaying ?: false)
+        onStateChanged?.invoke(mediaPlayer?.isPlaying == true)
     }
 
     /** Pause playback. */
     fun pause() {
         mediaPlayer?.pause()
         Log.d(TAG, "Pause")
-        onStateChanged?.(mediaPlayer?.isPlaying ?: false)
+        onStateChanged?.invoke(mediaPlayer?.isPlaying == true)
     }
 
     /** Seek to [positionMs] position. Only effective after preparation. */
@@ -231,7 +229,7 @@ class VlcPlaybackSession(
     /** Enumerate available audio and subtitle tracks and fire the callback. */
     private fun enumerateTracks() {
         try {
-            val audioTracks = mediaPlayer?.audioTracks ?: emptyArrayOf<MediaPlayer.TrackDescription>()
+            val audioTracks = mediaPlayer?.audioTracks ?: emptyArray<MediaPlayer.TrackDescription>()
             val audioNames = mutableListOf<String>()
             for (i in audioTracks.indices) {
                 val fmt = audioTracks[i]
@@ -244,17 +242,17 @@ class VlcPlaybackSession(
                 audioNames.add(name)
             }
 
-            val subTracks = mediaPlayer?.spuTracks ?: emptyArrayOf<MediaPlayer.TrackDescription>()
+            val subTracks = mediaPlayer?.spuTracks ?: emptyArray<MediaPlayer.TrackDescription>()
             val subtitleNames = mutableListOf<String>()
             for (i in subTracks.indices) {
                 val name = if (i == 0) "External/Embedded" else "Subtitle track ${i + 1}"
                 subtitleNames.add(name)
             }
 
-            onTracksChanged?.(audioNames, subtitleNames)
+            onTracksChanged?.invoke(audioNames, subtitleNames)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enumerate tracks", e)
-            onTracksChanged?.(emptyList(), emptyList())
+            onTracksChanged?.invoke(emptyList(), emptyList())
         }
     }
 
