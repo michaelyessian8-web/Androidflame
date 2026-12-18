@@ -321,6 +321,7 @@ fun PlayerScreen(
     // Tracks whether auto-skip opening credits has run for this playback
     // session so it only seeks once, not on every state change.
     var autoSkipDone by remember(item.id) { mutableStateOf(false) }
+    val effectiveResumeMs = initialResumeMs
     val streamUrl = remember(item.url, item.fileName) {
         // Offline-first on the phone: a downloaded torrent file in
         // the local library folder plays directly from storage.
