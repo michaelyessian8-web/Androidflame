@@ -65,17 +65,14 @@ class VlcPlaybackSession(
     )
 
     /** LibVLC options for 10-bit / HDR10 content: enables hardware-accelerated
-     *  decoding of 10-bit HEVC (Main10), AV1, and VP9, plus HDR tone mapping
-     *  passthrough so the TV handles HDR output. Falls back to software if the
-     *  device lacks a 10-bit hardware decoder. */
+     *  decoding of 10-bit HEVC (Main10), AV1, and VP9 via `--avcodec-hw=auto`,
+     *  with the full codec set (`--codec=all`) so 10-bit codecs are always
+     *  available. Falls back to software decoding if the device lacks a
+     *  10-bit hardware decoder. */
     private val tenBitOptions = listOf<String>(
         "--network-caching=2000",
         "--codec=all",
         "--avcodec-hw", "auto",
-        "--avcodec-hw-ten-bit", "auto",
-        "--hdr", "auto",
-        "--color-range", "auto",
-        "--color-space", "auto",
         "--subtitle-forced-only", "no"
     )
 
