@@ -667,6 +667,24 @@ fun PlayerScreen(
                             vlcActive = true
                         }
                     ) { Text("📟  Play with VLC", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+
+                    // 📱 Open in external VLC app (uses installed VLC, not bundled libvlc)
+                    Button(
+                        onClick = {
+                            playbackError = ""
+                            if (!openInExternalVLC(context, streamUrl)) {
+                                playbackError = "VLC app not installed. Install VLC from Play Store or APKMirror."
+                            }
+                        },
+                        shape = RoundedCornerShape(8),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3F51B5), contentColor = Color.White),
+                        modifier = Modifier.focusRequester(externalFocus).tvActivate {
+                            playbackError = ""
+                            if (!openInExternalVLC(context, streamUrl)) {
+                                playbackError = "VLC app not installed. Install VLC from Play Store or APKMirror."
+                            }
+                        }
+                    ) { Text("📱  Open in External VLC", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }
@@ -698,6 +716,28 @@ fun PlayerScreen(
                 Text("Press Back to return to details", color = Color(0xFFB3B3B3), fontSize = 13.sp,
                     modifier = Modifier.padding(top = 10.dp))
             }
+        }
+    }
+}
+
+/** Try to open [url] in an externally installed VLC app (org.videolan.vlc). */
+private fun openInExternalVLC(context: Context, url: String): Boolean {
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(Uri.parse(url), "video/*")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        setPackage("org.videolan.vlc")
+    }
+    return try {
+        context.startActivity(intent)
+        true
+    } catch (_: Exception) {
+        // Fallback to system chooser so user can pick VLC manually
+        val chooser = Intent.createChooser(intent, "Open with VLC")
+        try {
+            context.startActivity(chooser)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 }
