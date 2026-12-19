@@ -351,7 +351,7 @@ fun PlayerScreen(
 
         // 1) Try ExoPlayer (Media3) first - hardware decode, best Range/seek
         try {
-            val s = ExoPlayerSession(context, vlcTextureView, allowTenBitHw = tenBit)
+            val s = ExoPlayerSession(context, vlcTextureView)
             s.onPositionChanged = { currentMs, _ ->
                 lastPositionMs = currentMs
                 healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
@@ -364,7 +364,7 @@ fun PlayerScreen(
                     AudioTrackOption(index = idx, label = name, language = name, selected = false)
                 }
             }
-            s.prepare(streamUrl, tenBit = tenBit)
+            s.prepare(streamUrl)
             s.play()
             exoAttempt = s
         } catch (e: Exception) {
@@ -648,7 +648,8 @@ fun PlayerScreen(
                                 Text((if (option.selected) "✓ " else "") + option.label)
                             },
             onClick = {
-                                vlcSession?.setAudioTrack(option.index)
+                                exoSession?.setAudioTrack(option.index)
+                                    ?: vlcSession?.setAudioTrack(option.index)
                                 showAudioMenu = false
                             }
                         )
