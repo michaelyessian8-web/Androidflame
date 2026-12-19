@@ -57,6 +57,7 @@ import com.flametv.ui.nextEpisodeAfter
 import com.flametv.ui.tvActivate
 import java.io.File
 import kotlin.math.roundToInt
+import com.flametv.player.ExoPlayerSession
 import com.flametv.ui.screen.VlcPlaybackSession
 
 /**
@@ -271,6 +272,8 @@ fun PlayerScreen(
     var vlcActive by remember(item.id) { mutableStateOf(false) }
     // Last error shown in the error panel.
     var playbackError by remember(item.id) { mutableStateOf("") }
+    // External players detected on this device (Kodi, VLC app, etc.)
+    var externalPlayersAvailable by remember(item.id) { mutableStateOf(emptyList<ExternalVideoPlayer>()) }
     // Whether the audio language dropdown is open.
     var showAudioMenu by remember { mutableStateOf(false) }
 
@@ -315,6 +318,7 @@ fun PlayerScreen(
     // ---- VLC Playback Session ----
     val vlcTextureView = remember { TextureView(context) }
     var vlcSession by remember(item.id) { mutableStateOf<VlcPlaybackSession?>(null) }
+    var exoSession by remember(item.id) { mutableStateOf<ExoPlayerSession?>(null) }
     val instanceToken = remember { Any() }
     var audioOptions by remember(item.id) { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
 
@@ -332,34 +336,105 @@ fun PlayerScreen(
             it.release()
         }
         vlcSession = null
+        exoSession?.let {
+            ActiveVlcPlayerRegistry.release(it, instanceToken)
+            it.release()
+        }
+        exoSession = null
 
-        // Create new VLC session with our TextureView
+        // Determine 10-bit / HDR10 content flag
         val tenBit = isTenBitContent(streamUrl, item.fileName)
-        val session = VlcPlaybackSession(context, vlcTextureView, allowTenBitHw = tenBit)
-        session.onPositionChanged = { currentMs, _ ->
-            lastPositionMs = currentMs
-            healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
-            if (healthyTicks >= 5) {
-                healthyTicks = 0
-                autoRetryCount = 0
+
+        var exoAttempt: ExoPlayerSession? = null
+        var vlcAttempt: VlcPlaybackSession? = null
+        var lastError: String? = null
+
+        // 1) Try ExoPlayer (Media3) first - hardware decode, best Range/seek
+        try {
+            val s = ExoPlayerSession(context, vlcTextureView, allowTenBitHw = tenBit)
+            s.onPositionChanged = { currentMs, _ ->
+                lastPositionMs = currentMs
+                healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
+                if (healthyTicks >= 5) { healthyTicks = 0; autoRetryCount = 0 }
+            }
+            s.onStateChanged = { _ -> }
+            s.onError = { errorMsg -> playbackError = errorMsg }
+            s.onTracksChanged = { audioNames, _ ->
+                audioOptions = audioNames.mapIndexed { idx, name ->
+                    AudioTrackOption(index = idx, label = name, language = name, selected = false)
+                }
+            }
+            s.prepare(streamUrl, tenBit = tenBit)
+            s.play()
+            exoAttempt = s
+        } catch (e: Exception) {
+            android.util.Log.e("PlayerScreen", "ExoPlayer cannot play this video", e)
+            lastError = e.message
+        }
+
+        // 2) ExoPlayer failed to prepare -> try LibVLC (software/every-codec fallback)
+        if (exoAttempt == null) {
+            try {
+                val s = VlcPlaybackSession(context, vlcTextureView, allowTenBitHw = tenBit)
+                s.onPositionChanged = { currentMs, _ ->
+                    lastPositionMs = currentMs
+                    healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
+                    if (healthyTicks >= 5) { healthyTicks = 0; autoRetryCount = 0 }
+                }
+                s.onStateChanged = { _ -> }
+                s.onError = { errorMsg -> playbackError = errorMsg }
+                s.onTracksChanged = { audioNames, _ ->
+                    audioOptions = audioNames.mapIndexed { idx, name ->
+                        AudioTrackOption(index = idx, label = name, language = name, selected = false)
+                    }
+                }
+                s.prepare(streamUrl, tenBit = tenBit)
+                s.play()
+                vlcAttempt = s
+            } catch (e: Exception) {
+                android.util.Log.e("PlayerScreen", "LibVLC cannot play this video either", e)
+                lastError = e.message ?: lastError
             }
         }
-        session.onStateChanged = { _ -> }
-        session.onError = { errorMsg -> playbackError = errorMsg }
-        session.onTracksChanged = { audioNames, _ ->
-            audioOptions = audioNames.mapIndexed { idx, name ->
-                AudioTrackOption(index = idx, label = name, language = name, selected = false)
+
+        // 3) No player could prepare the video -> check for external players
+        when {
+            exoAttempt != null -> {
+                ActiveVlcPlayerRegistry.claim(exoAttempt, instanceToken)
+                exoSession = exoAttempt
+            }
+            vlcAttempt != null -> {
+                ActiveVlcPlayerRegistry.claim(vlcAttempt, instanceToken)
+                vlcSession = vlcAttempt
+            }
+            else -> {
+                // Check if any external player (Kodi, VLC) is installed
+                val externalPlayers = ExternalPlayerDetector.availablePlayers(context)
+                if (externalPlayers.isNotEmpty()) {
+                    val names = externalPlayers.joinToString(" / ") { it.displayName }
+                    playbackError = "No built-in player supports this video (" +
+                        (lastError ?: "unknown error") + "). " +
+                        "External player found: $names — tap an external player button to open."
+                    externalPlayersAvailable = externalPlayers
+                } else {
+                    playbackError = "No available player supports this video. " +
+                        "ExoPlayer and VLC both failed" +
+                        (lastError?.let { ": $it" } ?: ".") +
+                        " Try converting it to H.264/AAC or opening it in an external player."
+                    externalPlayersAvailable = emptyList()
+                }
             }
         }
-        session.prepare(streamUrl, tenBit = tenBit)
-        session.play()
-        ActiveVlcPlayerRegistry.claim(session, instanceToken)
-        vlcSession = session
     }
 
     // When vlcActive becomes true, re-prepare with VLC instead of ExoPlayer
     LaunchedEffect(vlcActive) {
         if (vlcActive) {
+            exoSession?.let {
+                ActiveVlcPlayerRegistry.release(it, instanceToken)
+                it.release()
+            }
+            exoSession = null
             vlcSession?.let {
                 ActiveVlcPlayerRegistry.release(it, instanceToken)
                 it.release()
@@ -398,14 +473,23 @@ fun PlayerScreen(
         }
     }
 
+    // Release ExoPlayer session when screen is disposed
+    DisposableEffect(exoSession) {
+        onDispose {
+            exoSession?.release()
+            exoSession = null
+        }
+    }
+
     // Sample the playhead every 2s so auto-recovery resumes from the
     // exact spot playback died at; ~10s of healthy playback resets the
     // auto-retry budget for the next hiccup.
-    LaunchedEffect(vlcSession) {
+    LaunchedEffect(exoSession) {
         while (true) {
             kotlinx.coroutines.delay(2_000)
-            if (vlcSession?.isPlaying() == true && (vlcSession?.getCurrentPosition() ?: 0L) > 0L) {
-                lastPositionMs = vlcSession?.getCurrentPosition() ?: 0L
+            val activeSession = exoSession ?: vlcSession
+            if (activeSession?.isPlaying() == true && (activeSession?.getCurrentPosition() ?: 0L) > 0L) {
+                lastPositionMs = activeSession?.getCurrentPosition() ?: 0L
                 if (++healthyTicks >= 5) {
                     healthyTicks = 0
                     autoRetryCount = 0
@@ -415,12 +499,12 @@ fun PlayerScreen(
     }
 
     // Auto-save progress every 10 seconds while playing.
-    LaunchedEffect(vlcSession) {
+    LaunchedEffect(exoSession) {
         while (true) {
             kotlinx.coroutines.delay(10_000)
-            val sessionNow = vlcSession
-            if (sessionNow?.isPlaying() == true && sessionNow.getDuration() > 0L) {
-                viewModel.saveProgress(item.id, sessionNow.getCurrentPosition(), sessionNow.getDuration())
+            val activeSession = exoSession ?: vlcSession
+            if (activeSession?.isPlaying() == true && activeSession.getDuration() > 0L) {
+                viewModel.saveProgress(item.id, activeSession.getCurrentPosition(), activeSession.getDuration())
             }
         }
     }
@@ -636,15 +720,26 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.padding(top = 12.dp)
                 ) {
-                    // ▶︎ Retry direct
+                    // ▶︎ Retry direct - try ExoPlayer first
                     Button(
                         onClick = {
                             playbackError = ""
                             autoRetryCount = 0
                             lastPositionMs = lastPositionMs
-                            runCatching {
-                                vlcSession?.seekTo(lastPositionMs)
-                                vlcSession?.play()
+                            when {
+                                exoSession != null -> {
+                                    runCatching {
+                                        exoSession?.seekTo(lastPositionMs)
+                                        exoSession?.play()
+                                    }
+                                }
+                                vlcSession != null -> {
+                                    runCatching {
+                                        vlcSession?.seekTo(lastPositionMs)
+                                        vlcSession?.play()
+                                    }
+                                }
+                                else -> { /* no session to retry with */ }
                             }
                         },
                         shape = RoundedCornerShape(8),
@@ -653,9 +748,20 @@ fun PlayerScreen(
                             playbackError = ""
                             autoRetryCount = 0
                             lastPositionMs = lastPositionMs
-                            runCatching {
-                                vlcSession?.seekTo(lastPositionMs)
-                                vlcSession?.play()
+                            when {
+                                exoSession != null -> {
+                                    runCatching {
+                                        exoSession?.seekTo(lastPositionMs)
+                                        exoSession?.play()
+                                    }
+                                }
+                                vlcSession != null -> {
+                                    runCatching {
+                                        vlcSession?.seekTo(lastPositionMs)
+                                        vlcSession?.play()
+                                    }
+                                }
+                                else -> { /* no session to retry with */ }
                             }
                         }
                     ) { Text("↺  Retry", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
@@ -674,37 +780,39 @@ fun PlayerScreen(
                         }
                     ) { Text("🔧  Convert & play H.264", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
 
-                    // ▶︎ Play with VLC (in-app LibVLC decoder fallback)
-                    Button(
-                        onClick = {
-                            playbackError = ""
-                            vlcActive = true
-                        },
-                        shape = RoundedCornerShape(8),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6200EE), contentColor = Color.White),
-                        modifier = Modifier.focusRequester(externalFocus).tvActivate {
-                            playbackError = ""
-                            vlcActive = true
-                        }
-                    ) { Text("📟  Play with VLC", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                    // VLC fallback button - enabled if we have a VLC session from previous attempt
+                    if (vlcSession != null || exoSession == null) {
+                        Button(
+                            onClick = {
+                                playbackError = ""
+                                vlcActive = true
+                            },
+                            shape = RoundedCornerShape(8),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6200EE), contentColor = Color.White),
+                            modifier = Modifier.focusRequester(externalFocus).tvActivate {
+                                playbackError = ""
+                                vlcActive = true
+                            }
+                        ) { Text("📟  Play with VLC", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                    }
 
-                    // 📱 Open in external VLC app (uses installed VLC, not bundled libvlc)
-                    Button(
-                        onClick = {
-                            playbackError = ""
-                            if (!openInExternalVLC(context, streamUrl)) {
-                                playbackError = "VLC app not installed. Install VLC from Play Store or APKMirror."
-                            }
-                        },
-                        shape = RoundedCornerShape(8),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3F51B5), contentColor = Color.White),
-                        modifier = Modifier.focusRequester(externalFocus).tvActivate {
-                            playbackError = ""
-                            if (!openInExternalVLC(context, streamUrl)) {
-                                playbackError = "VLC app not installed. Install VLC from Play Store or APKMirror."
-                            }
+                    // External player buttons based on installed apps
+                    if (externalPlayersAvailable.isNotEmpty()) {
+                        ExternalPlayerDetector.availablePlayers(context).forEach { player ->
+                            Button(
+                                onClick = {
+                                    playbackError = ""
+                                    ExternalPlayerDetector.openInBestInstalledPlayer(context, streamUrl)
+                                },
+                                shape = RoundedCornerShape(8),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3F51B5), contentColor = Color.White),
+                                modifier = Modifier.focusRequester(externalFocus).tvActivate {
+                                    playbackError = ""
+                                    ExternalPlayerDetector.openInBestInstalledPlayer(context, streamUrl)
+                                }
+                            ) { Text("📱  Open in ${player.displayName}", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                         }
-                    ) { Text("📱  Open in External VLC", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                    }
                 }
             }
         }
@@ -740,24 +848,7 @@ fun PlayerScreen(
     }
 }
 
-/** Try to open [url] in an externally installed VLC app (org.videolan.vlc). */
+/** Try to open [url] in the best installed external player (Kodi, VLC, etc.). */
 private fun openInExternalVLC(context: Context, url: String): Boolean {
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(Uri.parse(url), "video/*")
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        setPackage("org.videolan.vlc")
-    }
-    return try {
-        context.startActivity(intent)
-        true
-    } catch (_: Exception) {
-        // Fallback to system chooser so user can pick VLC manually
-        val chooser = Intent.createChooser(intent, "Open with VLC")
-        try {
-            context.startActivity(chooser)
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
+    return ExternalPlayerDetector.openInBestInstalledPlayer(context, url)
 }
