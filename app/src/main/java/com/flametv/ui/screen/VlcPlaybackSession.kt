@@ -32,7 +32,8 @@ import org.videolan.libvlc.MediaPlayer.EventListener
  */
 class VlcPlaybackSession(
     private val context: Context,
-    private val textureView: TextureView
+    private val textureView: TextureView,
+    private val allowTenBitHw: Boolean = true
 ) {
 
     private var libVLC: LibVLC? = null
@@ -55,7 +56,7 @@ class VlcPlaybackSession(
 
     private val TAG = "VlcPlaybackSession"
 
-    /** Minimal LibVLC options: full codec support, network caching. */
+    /** LibVLC options for standard (8-bit) playback: full codec support, network caching. */
     private val defaultOptions = listOf<String>(
         "--network-caching=2000",
         "--codec=all",
@@ -63,14 +64,34 @@ class VlcPlaybackSession(
         "--subtitle-forced-only", "no"
     )
 
+    /** LibVLC options for 10-bit / HDR10 content: enables hardware-accelerated
+     *  decoding of 10-bit HEVC (Main10), AV1, and VP9, plus HDR tone mapping
+     *  passthrough so the TV handles HDR output. Falls back to software if the
+     *  device lacks a 10-bit hardware decoder. */
+    private val tenBitOptions = listOf<String>(
+        "--network-caching=2000",
+        "--codec=all",
+        "--avcodec-hw", "auto",
+        "--avcodec-hw-ten-bit", "auto",
+        "--hdr", "auto",
+        "--color-range", "auto",
+        "--color-space", "auto",
+        "--subtitle-forced-only", "no"
+    )
+
     // ---------- Public API ----------
 
-    /** Prepare media from [mediaUrl] (local file:// or http/https). */
-    fun prepare(mediaUrl: String) {
+    /** Prepare media from [mediaUrl] (local file:// or http/https).
+     *
+     * @param tenBit When true, uses 10-bit / HDR10 LibVLC options (hardware
+     *   HEVC Main10 / AV1 / VP9 decoding + HDR passthrough).
+     */
+    fun prepare(mediaUrl: String, tenBit: Boolean = false) {
         release()
         try {
             currentUrl = mediaUrl
-            libVLC = LibVLC(context, ArrayList(defaultOptions))
+            val opts = if (tenBit && allowTenBitHw) tenBitOptions else defaultOptions
+            libVLC = LibVLC(context, ArrayList(opts))
             mediaPlayer = MediaPlayer(libVLC!!)
 
             val media = Media(libVLC!!, Uri.parse(mediaUrl))

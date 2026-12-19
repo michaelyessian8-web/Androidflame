@@ -182,6 +182,24 @@ private fun localLibraryFile(url: String, fileName: String): File? {
     return null
 }
 
+/** Detects 10-bit / HDR10 video content from a filename or URL.
+ *
+ * Looks for explicit "10bit"/"10-bit" tokens, HEVC/x265/H.265 at 2160p/4K
+ * (commonly 10-bit), AV1, and HDR10/Dolby Vision markers. Returns true when
+ * the content should use LibVLC's 10-bit hardware decoding path.
+ */
+private fun isTenBitContent(url: String, fileName: String): Boolean {
+    val text = (url + " " + fileName).lowercase()
+    return when {
+        text.contains("10bit") || text.contains("10-bit") || text.contains("10_bit") -> true
+        text.contains("hdr10") || text.contains("hdr10+") || text.contains("dolby vision") || text.contains("dv") -> true
+        (text.contains("x265") || text.contains("h.265") || text.contains("h265") || text.contains("hevc")) &&
+            (text.contains("2160p") || text.contains("4k") || text.contains("uhd")) -> true
+        text.contains("av1") || text.contains("av1 ") -> true
+        else -> false
+    }
+}
+
 /** One selectable audio track in the language dropdown. */
 private data class AudioTrackOption(
     val index: Int,
@@ -316,7 +334,8 @@ fun PlayerScreen(
         vlcSession = null
 
         // Create new VLC session with our TextureView
-        val session = VlcPlaybackSession(context, vlcTextureView)
+        val tenBit = isTenBitContent(streamUrl, item.fileName)
+        val session = VlcPlaybackSession(context, vlcTextureView, allowTenBitHw = tenBit)
         session.onPositionChanged = { currentMs, _ ->
             lastPositionMs = currentMs
             healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
@@ -332,7 +351,7 @@ fun PlayerScreen(
                 AudioTrackOption(index = idx, label = name, language = name, selected = false)
             }
         }
-        session.prepare(streamUrl)
+        session.prepare(streamUrl, tenBit = tenBit)
         session.play()
         ActiveVlcPlayerRegistry.claim(session, instanceToken)
         vlcSession = session
@@ -347,7 +366,8 @@ fun PlayerScreen(
             }
             vlcSession = null
 
-            val session = VlcPlaybackSession(context, vlcTextureView)
+            val tenBit = isTenBitContent(streamUrl, item.fileName)
+            val session = VlcPlaybackSession(context, vlcTextureView, allowTenBitHw = tenBit)
             session.onPositionChanged = { currentMs, _ ->
                 lastPositionMs = currentMs
                 healthyTicks = if (currentMs > 0) healthyTicks + 1 else 0
@@ -363,7 +383,7 @@ fun PlayerScreen(
                     AudioTrackOption(index = idx, label = name, language = name, selected = false)
                 }
             }
-            session.prepare(streamUrl)
+            session.prepare(streamUrl, tenBit = tenBit)
             session.play()
             ActiveVlcPlayerRegistry.claim(session, instanceToken)
             vlcSession = session
